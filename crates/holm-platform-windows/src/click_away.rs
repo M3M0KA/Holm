@@ -91,9 +91,9 @@ impl ClickAwayPlatform for WindowsClickAwayPlatform {
             let taken = self.watch.lock().unwrap_or_else(|e| e.into_inner()).take();
             if let Some(mut handle) = taken {
                 handle.stop.store(true, Ordering::Relaxed);
-                if let Some(thread) = handle.thread.take() {
-                    let _ = thread.join();
-                }
+                // Not joined: the watcher sleeps up to 35 ms, and this runs on the UI thread
+                // just as the notch starts to close. It ends by itself at its next wake.
+                drop(handle.thread.take());
             }
         }
     }

@@ -119,6 +119,9 @@ pub struct NotchWindow {
     pointer_pressed: bool,
     pending_sleep_events: Arc<Mutex<Vec<bool>>>,
     _sleep_sub: Subscription,
+    /// Set by the platform when a click lands outside Holm while the notch is open.
+    clicked_elsewhere: Arc<std::sync::atomic::AtomicBool>,
+    _click_away_sub: Subscription,
     pending_conn_events: Arc<Mutex<Vec<bool>>>,
     _conn_sub: Subscription,
     pending_hotkey_events: Arc<Mutex<usize>>,
@@ -242,6 +245,15 @@ impl NotchWindow {
                 disp.post(Box::new(|| {}));
             }))
         };
+        let clicked_elsewhere = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let click_away_sub = {
+            let flag = Arc::clone(&clicked_elsewhere);
+            let disp = Arc::clone(&dispatcher);
+            platform.click_away.subscribe_clicked_elsewhere(Arc::new(move || {
+                flag.store(true, std::sync::atomic::Ordering::Release);
+                disp.post(Box::new(|| {}));
+            }))
+        };
         let pending_conn_events = Arc::new(Mutex::new(Vec::new()));
         let conn_sub = {
             let q = Arc::clone(&pending_conn_events);
@@ -302,6 +314,8 @@ impl NotchWindow {
             pointer_pressed: false,
             pending_sleep_events,
             _sleep_sub: sleep_sub,
+            clicked_elsewhere,
+            _click_away_sub: click_away_sub,
             pending_conn_events,
             _conn_sub: conn_sub,
             pending_hotkey_events,
@@ -1070,8 +1084,18 @@ impl NotchWindow {
         // Scale/EQ/Verity dynamic timers
         self.sync_periodic_timers(engine, resolved.state, now_s);
         self.update_call_pause(&state.settings);
+        // Nothing is watched while nothing is open.
+        platform.click_away.watch(self.closes_on_click_away(state));
 
         self.last_resolved = resolved;
+    }
+
+    /// The notch is open and a click elsewhere should close it (a pinned clock stays).
+    fn closes_on_click_away(&self, state: &AppState) -> bool {
+        self.expanded_request
+            && !self
+                .home
+                .pinned_clock_open(self.expanded_request || state.notch_state == NotchState::Expanded)
     }
 
     fn sync_periodic_timers(&self, engine: &mut UiEngine, state: NotchState, now_s: f64) {
@@ -1110,6 +1134,20 @@ impl NotchWindow {
                 .unwrap_or_else(|e| e.into_inner());
             std::mem::take(&mut *g)
         };
+        // A click anywhere that isn't Holm closes the open notch, as a menu closes
+        // (`NotchWindow.ClickAway.cs`).
+        // shortcut: only the open notch; peek, volume and task pop-outs still time out by themselves.
+        if self
+            .clicked_elsewhere
+            .swap(false, std::sync::atomic::Ordering::AcqRel)
+            && self.closes_on_click_away(state)
+            && !self.context_menu.is_open
+        {
+            self.motion.disarm_expand_140ms(&mut engine.motion, now_s);
+            self.tools.end_typing(engine, state);
+            self.expanded_request = false;
+            self.apply_state(engine, state, platform, sharing, session, dev_top, true, now_s);
+        }
         let now_utc_step = Timestamp::now();
         for going in sleep_evs {
             self.notify

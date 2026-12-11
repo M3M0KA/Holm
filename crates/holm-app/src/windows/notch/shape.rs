@@ -741,6 +741,44 @@ impl NotchShape {
         self.hit_region_height * self.hit_region_scale * 1.15 + 2.0
     }
 
+    /// `EnsureFrameFits` (`NotchWindow.cs`): Win32 clips the drawing to the hit region, so the
+    /// window and the region must hold this frame. Both only ever grow here, and only when the
+    /// frame needs it: setting them on every frame cut the opening notch and made it jump.
+    #[allow(clippy::too_many_arguments)]
+    pub fn ensure_frame_fits(
+        &mut self,
+        engine: &mut UiEngine,
+        session: &mut Option<&mut dyn HostSession>,
+        settings: &AppSettings,
+        dev_top: i32,
+        frame_width: f64,
+        h: f64,
+        scale: f64,
+        popup_rects: &[Rect],
+        popup_bottom: Option<f64>,
+    ) {
+        let width = frame_width.ceil() + NotchPlacement::WIDTH_PADDING;
+        let height = (h * scale).ceil() + 2.0;
+        self.ensure_window_height_for_animation(engine, session, h, scale, popup_bottom);
+        let resize = width > self.window_width && self.window_width < self.screen_width;
+        if resize {
+            // Room for the next frames, so a large overshoot resizes the window once.
+            self.fit_window_width(engine, session, settings, dev_top, frame_width + 16.0);
+        }
+        let (hit_w, hit_h) = (
+            self.effective_hit_region_width(),
+            self.effective_hit_region_height(),
+        );
+        if !resize && width <= hit_w && height <= hit_h {
+            return;
+        }
+        // The region is kept as a shape size; turn the grown region back into one.
+        let s = self.hit_region_scale.max(0.1);
+        self.hit_region_width = hit_w.max(width) / (1.12 * s) - 2.0 * MAX_EAR;
+        self.hit_region_height = (hit_h.max(height) - 2.0) / (1.15 * s);
+        self.apply_hit_region(engine, popup_rects);
+    }
+
     pub fn apply_hit_region(&mut self, engine: &UiEngine, extra_logical_rects: &[Rect]) {
         let hs = self.hit_scale();
         let mut rects = vec![hit_region_rect(

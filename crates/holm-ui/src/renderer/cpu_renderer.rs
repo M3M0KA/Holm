@@ -5,7 +5,7 @@ use std::num::NonZeroU32;
 use std::sync::Arc;
 
 use tiny_skia::{
-    BlendMode, Color, FillRule, FilterQuality, GradientStop as SkiaStop, IntSize, LineCap as SkiaCap,
+    Color, FillRule, FilterQuality, GradientStop as SkiaStop, IntSize, LineCap as SkiaCap,
     LineJoin as SkiaJoin, LinearGradient, Mask, Paint, Path, PathBuilder, Pattern, Pixmap,
     PixmapPaint, RadialGradient, SpreadMode, Stroke, SweepGradient, Transform,
 };
@@ -19,7 +19,8 @@ use crate::fonts::GlyphAtlas;
 use crate::renderer::{RenderError, TextureStore};
 
 struct LayerFrame {
-    prev_pixmap: Pixmap,
+    /// `None`: an opaque layer, drawn straight onto the pixmap below it.
+    prev_pixmap: Option<Pixmap>,
     prev_transform: Affine2D,
     opacity: f32,
     transform: Affine2D,
@@ -111,41 +112,53 @@ impl CpuRenderer {
         let phys_w = self.pixmap.width();
         let phys_h = self.pixmap.height();
 
-        let mut clip_stack: Vec<Mask> = Vec::new();
+        // Always empty: clips are layers (see PushClip), so every draw below runs unmasked.
+        let clip_stack: Vec<Mask> = Vec::new();
+        let mut clip_layers: Vec<(Mask, Pixmap)> = Vec::new();
         let mut layer_stack: Vec<LayerFrame> = Vec::new();
         let mut current_transform = Affine2D::scale(scale_f, scale_f);
 
         for cmd in &list.commands {
             match cmd {
                 DisplayCommand::PushClip(shape) => {
-                    if let Some(mut mask) = build_clip_mask(
+                    // Children draw unclipped into their own pixmap and PopClip composites it
+                    // through the mask: tiny-skia fills through a mask cost 2-3x as much, which
+                    // held the open notch at ~12 fps on a 2x display.
+                    let mask = build_clip_mask(
                         shape,
                         phys_w,
                         phys_h,
                         current_transform.to_tiny_skia(),
-                    ) {
-                        if let Some(prev) = clip_stack.last() {
-                            intersect_masks(&mut mask, prev);
+                    )
+                    .unwrap_or_else(|| {
+                        // As before: an unbuildable clip inside a clip adds nothing, a lone one hides all.
+                        let mut m = Mask::new(phys_w, phys_h).expect("mask");
+                        if !clip_layers.is_empty() {
+                            m.data_mut().fill(255);
                         }
-                        clip_stack.push(mask);
-                    } else if let Some(prev) = clip_stack.last() {
-                        // Duplicate previous mask so PopClip stays balanced
-                        let mut empty = Mask::new(phys_w, phys_h).expect("mask");
-                        empty.data_mut().copy_from_slice(prev.data());
-                        clip_stack.push(empty);
-                    } else {
-                        clip_stack.push(Mask::new(phys_w, phys_h).expect("mask"));
-                    }
+                        m
+                    });
+                    let below = std::mem::replace(
+                        &mut self.pixmap,
+                        Pixmap::new(phys_w, phys_h).expect("clip pixmap"),
+                    );
+                    clip_layers.push((mask, below));
                 }
                 DisplayCommand::PopClip => {
-                    clip_stack.pop();
+                    if let Some((mask, below)) = clip_layers.pop() {
+                        let clipped = std::mem::replace(&mut self.pixmap, below);
+                        composite_layer(&mut self.pixmap, &clipped, 1.0, Some(&mask));
+                    }
                 }
                 DisplayCommand::PushLayer { opacity, transform } => {
-                    let prev_pixmap = std::mem::replace(
-                        &mut self.pixmap,
-                        Pixmap::new(phys_w, phys_h).expect("layer pixmap"),
-                    );
-                    self.pixmap.fill(Color::TRANSPARENT);
+                    // A full-window pixmap per layer cost ~9 ms a frame each on a 2x display;
+                    // an opaque layer composites to the same pixels drawn in place.
+                    let prev_pixmap = (*opacity < 0.999).then(|| {
+                        std::mem::replace(
+                            &mut self.pixmap,
+                            Pixmap::new(phys_w, phys_h).expect("layer pixmap"),
+                        )
+                    });
                     layer_stack.push(LayerFrame {
                         prev_pixmap,
                         prev_transform: current_transform,
@@ -156,20 +169,16 @@ impl CpuRenderer {
                 }
                 DisplayCommand::PopLayer => {
                     if let Some(frame) = layer_stack.pop() {
-                        let layer_pixmap = std::mem::replace(&mut self.pixmap, frame.prev_pixmap);
                         current_transform = frame.prev_transform;
                         let _ = frame.transform;
-                        let paint = PixmapPaint {
-                            opacity: frame.opacity,
-                            blend_mode: BlendMode::SourceOver,
-                            quality: FilterQuality::Bilinear,
+                        let Some(prev_pixmap) = frame.prev_pixmap else {
+                            continue;
                         };
-                        self.pixmap.draw_pixmap(
-                            0,
-                            0,
-                            layer_pixmap.as_ref(),
-                            &paint,
-                            Transform::identity(),
+                        let layer_pixmap = std::mem::replace(&mut self.pixmap, prev_pixmap);
+                        composite_layer(
+                            &mut self.pixmap,
+                            &layer_pixmap,
+                            frame.opacity,
                             clip_stack.last(),
                         );
                     }
@@ -227,7 +236,16 @@ impl CpuRenderer {
                     ry,
                     brush,
                 } => {
-                    if let Some(path) = build_ellipse_path(*center, *rx, *ry) {
+                    if fill_soft_radial_ellipse(
+                        &mut self.pixmap,
+                        *center,
+                        *rx,
+                        *ry,
+                        brush,
+                        current_transform.m,
+                    ) {
+                        // drawn by the fast path
+                    } else if let Some(path) = build_ellipse_path(*center, *rx, *ry) {
                         let bounds = Rect::new(center[0] - rx, center[1] - ry, rx * 2.0, ry * 2.0);
                         let ts = current_transform.to_tiny_skia();
                         let mask = clip_stack.last();
@@ -374,6 +392,17 @@ impl CpuRenderer {
                 }
             }
         }
+        // A list that ends inside a clip or layer still shows what was drawn below it.
+        while let Some((mask, below)) = clip_layers.pop() {
+            let clipped = std::mem::replace(&mut self.pixmap, below);
+            composite_layer(&mut self.pixmap, &clipped, 1.0, Some(&mask));
+        }
+        while let Some(frame) = layer_stack.pop() {
+            if let Some(below) = frame.prev_pixmap {
+                let layer = std::mem::replace(&mut self.pixmap, below);
+                composite_layer(&mut self.pixmap, &layer, frame.opacity, None);
+            }
+        }
     }
 
     pub fn render_and_present(
@@ -460,6 +489,10 @@ impl CpuRenderer {
         ts: Transform,
         mask: Option<&Mask>,
     ) {
+        // A fully transparent fill changes nothing but still cost ~5 ms on a full-window rect.
+        if matches!(brush, Brush::Solid(c) if c.a() == 0) {
+            return;
+        }
         let mut paint = Paint {
             anti_alias: true,
             ..Default::default()
@@ -803,10 +836,167 @@ fn build_clip_mask(shape: &ClipShape, w: u32, h: u32, ts: Transform) -> Option<M
     Some(mask)
 }
 
-fn intersect_masks(dst: &mut Mask, other: &Mask) {
-    for (d, &o) in dst.data_mut().iter_mut().zip(other.data().iter()) {
-        *d = (((*d as u16) * (o as u16) + 127) / 255) as u8;
+/// Source-over of a same-size premultiplied layer at `opacity`, through `mask`.
+/// tiny-skia's `draw_pixmap` took ~8 ms for a full 2x notch window; this skips empty pixels.
+fn composite_layer(dst: &mut Pixmap, src: &Pixmap, opacity: f32, mask: Option<&Mask>) {
+    let op = (opacity.clamp(0.0, 1.0) * 255.0).round() as u32;
+    let mask = mask.map(|m| m.data());
+    for (i, (d, s)) in dst
+        .data_mut()
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .zip(src.data().as_chunks::<4>().0.iter())
+        .enumerate()
+    {
+        if s[3] == 0 {
+            continue;
+        }
+        // Coverage 0..=255 of this pixel: layer opacity times clip mask.
+        let k = match mask {
+            Some(m) => div255(op * m[i] as u32),
+            None => op,
+        };
+        if k == 0 {
+            continue;
+        }
+        if k == 255 && s[3] == 255 {
+            *d = *s;
+            continue;
+        }
+        let inv = 255 - div255(s[3] as u32 * k);
+        let (sp, dp) = (u32::from_le_bytes(*s), u32::from_le_bytes(*d));
+        let rb = div255_lanes((sp & LANES) * k + (dp & LANES) * inv);
+        let ag = div255_lanes(((sp >> 8) & LANES) * k + ((dp >> 8) & LANES) * inv);
+        *d = (rb | (ag << 8)).to_le_bytes();
     }
+}
+
+/// Two 8-bit channels in one `u32`, 16 bits apart.
+const LANES: u32 = 0x00FF_00FF;
+
+/// `div255` on both 16-bit halves at once (each half at most `255 * 255 + 127`).
+#[inline]
+fn div255_lanes(v: u32) -> u32 {
+    let t = v + 0x0080_0080;
+    ((t + ((t >> 8) & LANES)) >> 8) & LANES
+}
+
+/// Rounded `x / 255` for `x <= 255 * 255 * 2`, without a division.
+#[inline]
+fn div255(x: u32) -> u32 {
+    let x = x + 128;
+    (x + (x >> 8)) >> 8
+}
+
+/// The album wash: an ellipse filled with a centred radial gradient that fades to nothing at
+/// its edge. tiny-skia took ~10 ms for each on a 2x display, a third of the opening frame; a
+/// table over the squared radius does it in about 2 ms. Returns false for anything else.
+fn fill_soft_radial_ellipse(
+    dst: &mut Pixmap,
+    center: [f32; 2],
+    rx: f32,
+    ry: f32,
+    brush: &Brush,
+    m: [f32; 6],
+) -> bool {
+    let Brush::RadialGradient {
+        center: c,
+        origin: o,
+        radius: r,
+        stops,
+    } = brush
+    else {
+        return false;
+    };
+    let half = [0.5_f32, 0.5];
+    // Only the plain case: gradient centred on the ellipse and ending on its edge with alpha 0
+    // (so the edge needs no anti-aliasing), under a scale-and-move transform.
+    if *c != half || *o != half || *r != half || m[1] != 0.0 || m[2] != 0.0 {
+        return false;
+    }
+    let (Some(first), Some(last)) = (stops.first(), stops.last()) else {
+        return false;
+    };
+    // tiny-skia clamps offsets to 0..=1; outside that the fade would not end on the edge.
+    if last.color.a() != 0
+        || first.offset < 0.0
+        || last.offset > 1.0
+        || stops.windows(2).any(|w| w[1].offset < w[0].offset)
+    {
+        return false;
+    }
+    let (cx, cy) = (m[0] * center[0] + m[4], m[3] * center[1] + m[5]);
+    let (rx, ry) = ((m[0] * rx).abs(), (m[3] * ry).abs());
+    if !(rx.is_finite() && ry.is_finite() && cx.is_finite() && cy.is_finite()) || rx < 1.0 || ry < 1.0 {
+        return false;
+    }
+
+    // Premultiplied colour for each step of the squared radius.
+    const N: usize = 4096;
+    let rgba = |c: Color32| [c.r() as f32, c.g() as f32, c.b() as f32, c.a() as f32];
+    let mut lut = vec![0u32; N];
+    for (i, out) in lut.iter_mut().enumerate() {
+        let t = (i as f32 / (N - 1) as f32).sqrt();
+        let col = if t <= first.offset {
+            rgba(first.color)
+        } else if let Some(w) = stops.windows(2).find(|w| t <= w[1].offset) {
+            let span = w[1].offset - w[0].offset;
+            let f = if span > 0.0 { (t - w[0].offset) / span } else { 1.0 };
+            let (a, b) = (rgba(w[0].color), rgba(w[1].color));
+            [0, 1, 2, 3].map(|k| a[k] + (b[k] - a[k]) * f)
+        } else {
+            rgba(last.color)
+        };
+        let alpha = col[3] / 255.0;
+        *out = u32::from_le_bytes([
+            (col[0] * alpha).round() as u8,
+            (col[1] * alpha).round() as u8,
+            (col[2] * alpha).round() as u8,
+            col[3].round() as u8,
+        ]);
+    }
+
+    let (w, h) = (dst.width() as usize, dst.height() as usize);
+    let y0 = (cy - ry).floor().max(0.0) as usize;
+    let y1 = ((cy + ry).ceil().max(0.0) as usize).min(h);
+    let data = dst.data_mut();
+    for y in y0..y1 {
+        let ny = (y as f32 + 0.5 - cy) / ry;
+        let ny2 = ny * ny;
+        if ny2 >= 1.0 {
+            continue;
+        }
+        let half_w = rx * (1.0 - ny2).sqrt();
+        let x0 = (cx - half_w).floor().max(0.0) as usize;
+        let x1 = ((cx + half_w).ceil().max(0.0) as usize).min(w);
+        if x0 >= x1 {
+            continue;
+        }
+        for (x, d) in data[(y * w + x0) * 4..(y * w + x1) * 4]
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .enumerate()
+        {
+            let nx = ((x0 + x) as f32 + 0.5 - cx) / rx;
+            let t2 = nx * nx + ny2;
+            if t2 >= 1.0 {
+                continue;
+            }
+            let s = lut[(t2 * (N - 1) as f32) as usize];
+            let inv = 255 - (s >> 24);
+            if inv == 255 {
+                continue;
+            }
+            // Premultiplied source over: no channel can pass 255, so the halves never carry.
+            let dp = u32::from_le_bytes(*d);
+            let rb = div255_lanes((dp & LANES) * inv);
+            let ag = div255_lanes(((dp >> 8) & LANES) * inv);
+            *d = (s + (rb | (ag << 8))).to_le_bytes();
+        }
+    }
+    true
 }
 
 pub(crate) fn build_rounded_rect_path(rect: Rect, radii: [f32; 4]) -> Option<Path> {
@@ -1366,4 +1556,74 @@ pub(crate) fn build_dot_matrix_tile_sized(w: u32, h: u32, color: Color32) -> Pix
         pm.fill_path(&p, &paint, FillRule::Winding, Transform::identity(), None);
     }
     pm
+}
+
+
+#[cfg(test)]
+mod composite_layer_tests {
+    use super::*;
+    use tiny_skia::BlendMode;
+
+    #[test]
+    fn matches_tiny_skia_source_over() {
+        let mut layer = Pixmap::new(8, 8).unwrap();
+        layer.fill(Color::from_rgba8(200, 40, 10, 180));
+        let mut mask = Mask::new(8, 8).unwrap();
+        for (i, m) in mask.data_mut().iter_mut().enumerate() {
+            *m = (i * 4) as u8;
+        }
+        let mut ours = Pixmap::new(8, 8).unwrap();
+        ours.fill(Color::from_rgba8(10, 90, 220, 255));
+        let mut theirs = ours.clone();
+        composite_layer(&mut ours, &layer, 0.6, Some(&mask));
+        let paint = PixmapPaint {
+            opacity: 0.6,
+            blend_mode: BlendMode::SourceOver,
+            quality: FilterQuality::Nearest,
+        };
+        theirs.draw_pixmap(0, 0, layer.as_ref(), &paint, Transform::identity(), Some(&mask));
+        for (a, b) in ours.data().iter().zip(theirs.data()) {
+            assert!(a.abs_diff(*b) <= 2, "{a} vs {b}");
+        }
+    }
+
+    #[test]
+    fn soft_radial_ellipse_matches_tiny_skia() {
+        let stops = vec![
+            GradientStop { offset: 0.0, color: Color32::from_argb(117, 47, 134, 255) },
+            GradientStop { offset: 0.45, color: Color32::from_argb(53, 47, 134, 255) },
+            GradientStop { offset: 0.75, color: Color32::from_argb(14, 47, 134, 255) },
+            GradientStop { offset: 1.0, color: Color32::from_argb(0, 47, 134, 255) },
+        ];
+        let brush = Brush::RadialGradient {
+            center: [0.5, 0.5],
+            origin: [0.5, 0.5],
+            radius: [0.5, 0.5],
+            stops,
+        };
+        let (center, rx, ry) = ([40.0_f32, 10.0], 60.0_f32, 45.0_f32);
+        let ts = Affine2D::scale(2.0, 2.0);
+        let mut ours = Pixmap::new(200, 140).unwrap();
+        ours.fill(Color::from_rgba8(17, 17, 18, 255));
+        let mut theirs = ours.clone();
+        assert!(fill_soft_radial_ellipse(&mut ours, center, rx, ry, &brush, ts.m));
+
+        let bounds = Rect::new(center[0] - rx, center[1] - ry, rx * 2.0, ry * 2.0);
+        let mut paint = Paint { anti_alias: true, ..Default::default() };
+        paint.shader = brush_to_tiny_skia_shader(&brush, bounds).unwrap();
+        let path = build_ellipse_path(center, rx, ry).unwrap();
+        theirs.fill_path(&path, &paint, FillRule::Winding, ts.to_tiny_skia(), None);
+        for (a, b) in ours.data().iter().zip(theirs.data()) {
+            assert!(a.abs_diff(*b) <= 3, "{a} vs {b}");
+        }
+
+        // Anything but the plain case is left to tiny-skia.
+        let hard_edge = Brush::RadialGradient {
+            center: [0.5, 0.5],
+            origin: [0.5, 0.5],
+            radius: [0.5, 0.5],
+            stops: vec![GradientStop { offset: 1.0, color: Color32::from_argb(255, 1, 2, 3) }],
+        };
+        assert!(!fill_soft_radial_ellipse(&mut ours, center, rx, ry, &hard_edge, ts.m));
+    }
 }

@@ -161,6 +161,8 @@ pub struct WindowRegistry {
     pub selftest_mode: bool,
     pub last_hub_page: Option<String>,
     last_step_s: f64,
+    /// Whether an animation was still running when the last frame step ended.
+    animating_after_step: bool,
     last_badge_pos: Option<(i32, i32)>,
     last_hub_pos: Option<(i32, i32)>,
     last_call_pos: Option<(i32, i32)>,
@@ -237,6 +239,7 @@ impl WindowRegistry {
             selftest_mode: false,
             last_hub_page: None,
             last_step_s: 0.0,
+            animating_after_step: false,
             last_badge_pos: None,
             last_hub_pos: None,
             last_call_pos: None,
@@ -1048,7 +1051,14 @@ impl WindowRegistry {
                 .surfaces
                 .values()
                 .any(|s| s.scene.needs_frames());
-        compute_wait_timeout(needs_frames, self.engine.motion.next_timer_deadline_s(), now_s)
+        if needs_frames {
+            // One frame per 1/60 s counted from the last frame's start, not an 8 ms sleep after
+            // each frame: that made the period "draw time + 8 ms", uneven and slower than needed.
+            const FRAME_S: f64 = 1.0 / 60.0;
+            let wait = (self.last_step_s + FRAME_S - now_s).clamp(0.0, FRAME_S);
+            return Some(std::time::Duration::from_secs_f64(wait));
+        }
+        compute_wait_timeout(false, self.engine.motion.next_timer_deadline_s(), now_s)
     }
 
     pub fn apply_notch_state(
@@ -1081,7 +1091,9 @@ impl WindowRegistry {
         mut session: Option<&mut dyn HostSession>,
         now_s: f64,
     ) {
-        let dt_s = if self.last_step_s > 0.0 {
+        // The first frame after a rest takes no time step: the springs were retargeted just now,
+        // and stepping them by the idle gap (up to 50 ms) made the notch pop a third open at once.
+        let dt_s = if self.last_step_s > 0.0 && self.animating_after_step {
             (now_s - self.last_step_s).clamp(0.0, 0.05)
         } else {
             0.0
@@ -1125,6 +1137,7 @@ impl WindowRegistry {
         }
 
         let motion_step = self.engine.step_motion(dt_s, now_s);
+        self.animating_after_step = self.engine.motion.needs_animation_frames();
         let cmds = if let Some(ref mut notch) = self.notch {
             self.sharing.merge_owned_settings(&mut self.state.settings);
             notch.step_frame(

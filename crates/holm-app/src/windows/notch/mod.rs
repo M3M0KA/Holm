@@ -973,7 +973,13 @@ impl NotchWindow {
         }
 
         // Unfold stagger on newly entering Expanded
-        if prev_state != NotchState::Expanded && resolved.state == NotchState::Expanded && state.settings.animations {
+        // Only when it opens animated (C# `if (animate && ...) Unfold()`): a notch set open at once
+        // must not leave its rows mid-slide.
+        if animate
+            && prev_state != NotchState::Expanded
+            && resolved.state == NotchState::Expanded
+            && state.settings.animations
+        {
             let parts = self.home.unfold_parts();
             self.motion.unfold(engine, &parts, now_s);
         }
@@ -999,7 +1005,16 @@ impl NotchWindow {
             self.shape.position_window(sess, &state.settings, dev_top);
         }
 
-        if animate && state.settings.animations {
+        // Media apps report every few seconds; only animate when the shape really changes (as
+        // C#): a second apply_state while opening switched the springs to their shrink values.
+        let shape_changed = resolved.width != self.last_resolved.width
+            || resolved.height != self.last_resolved.height
+            || resolved.radius != self.last_resolved.radius
+            || resolved.mini != self.last_resolved.mini
+            || resolved.scale != self.last_resolved.scale;
+        if animate && state.settings.animations && !shape_changed {
+            // nothing moves
+        } else if animate && state.settings.animations {
             self.motion.move_shape_to(
                 engine,
                 &mut self.shape,
@@ -1010,14 +1025,8 @@ impl NotchWindow {
                 grow,
                 resolved.mini,
                 resize_open_height,
-                popup_bottom,
-            );
-            self.shape.update_hit_region(
-                engine,
-                resolved.width,
-                resolved.height,
-                resolved.scale,
                 &popup_rects,
+                popup_bottom,
             );
         } else {
             self.motion.snap_shape(
@@ -1333,6 +1342,13 @@ impl NotchWindow {
                 let clock_pinned = self.home.pinned_clock_open(
                     self.expanded_request || state.notch_state == NotchState::Expanded,
                 );
+                // A menu open or typing: try again shortly (C# restarts the timer), or the notch
+                // stays open after the menu closes with the pointer already outside.
+                if !clock_pinned
+                    && (self.context_menu.is_open || keep_typing || self.home.choosing_place)
+                {
+                    self.motion.arm_collapse_300ms(&mut engine.motion, now_s);
+                }
                 if !self.hovered
                     && !self.context_menu.is_open
                     && !keep_typing

@@ -189,6 +189,7 @@ impl NotchMotion {
         grow: bool,
         mini: bool,
         resize_open_height: bool,
+        popup_rects: &[Rect],
         popup_bottom: Option<f64>,
     ) {
         self.hover_boost = false;
@@ -225,13 +226,34 @@ impl NotchMotion {
             target.scale.max(engine.motion.scale.value),
             popup_bottom,
         );
+        // While it moves, the mouse region covers both where the shape is and where it is going
+        // (as C#): Win32 clips the drawing to it, so it must be there before the first frame.
+        shape.update_hit_region(
+            engine,
+            target.w.max(engine.motion.w.value),
+            target.h.max(engine.motion.h.value),
+            target.scale.max(engine.motion.scale.value),
+            popup_rects,
+        );
+        // Room for the springs' overshoot before the first frame: a higher Bounce level swings
+        // past the usual 12 %, and widening the window mid-animation moved the content sideways.
+        // Peak of a spring starting at rest: target + step * exp(-d*pi / sqrt(1 - d^2)).
+        let peak = |sp: &holm_core::spring::SpringValue| {
+            let d = sp.damping.clamp(0.05, 1.0);
+            let over = if d < 1.0 {
+                (-d * std::f64::consts::PI / (1.0 - d * d).sqrt()).exp()
+            } else {
+                0.0
+            };
+            sp.target.max(sp.value) + (sp.target - sp.value).abs() * over
+        };
+        let (peak_w, peak_scale) = (peak(&engine.motion.w), peak(&engine.motion.scale));
         shape.fit_window_width(
             engine,
             session,
             settings,
             dev_top,
-            (target.w.max(engine.motion.w.value) + 2.0 * MAX_EAR)
-                * target.scale.max(engine.motion.scale.value),
+            (peak_w + 2.0 * MAX_EAR) * peak_scale,
         );
         self.motion_running = true;
     }
@@ -302,12 +324,14 @@ impl NotchMotion {
             shape.ensure_window_height_for_animation(engine, session, th, ts, popup_bottom);
             shape.update_hit_region(engine, tw, th, ts, popup_rects);
             self.motion_running = true;
-        } else if !mini {
+        } else {
+            // Back to the resting shape, in mini too (C# `SetHoverBoost(false)`).
+            let _ = mini;
             self.shape_animating = true;
-            engine.motion.w.retarget_with(shape_w, 0.30, 0.72, cfg);
-            engine.motion.h.retarget_with(shape_h, 0.30, 0.72, cfg);
-            engine.motion.r.retarget_with(shape_r, 0.28, 0.75, cfg);
-            engine.motion.scale.retarget_with(shape_scale, 0.30, 0.72, cfg);
+            engine.motion.w.retarget_with(shape_w, 0.28, 0.62, cfg);
+            engine.motion.h.retarget_with(shape_h, 0.30, 0.62, cfg);
+            engine.motion.r.retarget_with(shape_r, 0.28, 0.65, cfg);
+            engine.motion.scale.retarget_with(shape_scale, 0.28, 0.62, cfg);
             self.motion_running = true;
         }
     }
@@ -442,29 +466,21 @@ impl NotchMotion {
         }
 
         let frame_width = w + 2.0 * (MAX_EAR + skew);
-        if (frame_width * scale).ceil() + NotchPlacement::WIDTH_PADDING > shape.window_width
-            && shape.window_width < shape.screen_width
-        {
-            shape.fit_window_width(
-                engine,
-                session,
-                settings,
-                dev_top,
-                frame_width * scale,
-            );
-        }
+        scale = NotchPlacement::fit_scale(scale, frame_width, shape.screen_width);
+        shape.ensure_frame_fits(
+            engine,
+            session,
+            settings,
+            dev_top,
+            frame_width * scale,
+            h,
+            scale,
+            popup_rects,
+            popup_bottom,
+        );
         let client_width = shape.window_width / scale.max(0.1);
         let max_width = shape.screen_width.min(client_width.max(frame_width.min(shape.screen_width)));
         scale = NotchPlacement::fit_scale(scale, frame_width, max_width);
-
-        shape.ensure_window_height_for_animation(
-            engine,
-            session,
-            h,
-            scale,
-            popup_bottom,
-        );
-        shape.update_hit_region(engine, w, h, scale, popup_rects);
 
         if let Some(scene) = engine.scene_mut(holm_ui::SurfaceRole::OverlayNotch) {
             shape.set_root_skew_and_scale(scene, self.drag_skew_deg, scale);
@@ -545,6 +561,7 @@ impl NotchMotion {
             [0.5, 0.5]
         };
 
+        let shown;
         let (cur_visible, cur_opacity, cur_scale) = {
             let Some(scene) = engine.scene_mut(holm_ui::SurfaceRole::OverlayNotch) else {
                 return;
@@ -553,6 +570,7 @@ impl NotchMotion {
                 return;
             };
             n.transform.origin = origin;
+            shown = n.hit_test_visible;
             n.hit_test_visible = show;
             (n.visible, n.transform.opacity as f64, n.transform.scale[0] as f64)
         };
@@ -569,6 +587,11 @@ impl NotchMotion {
                     scene.set_transform(node, t);
                 }
             }
+            return;
+        }
+        // Already showing, or already gone or on its way out (C# `if (show == shown) return`):
+        // a second apply_state while opening restarted the pop and fade from the middle.
+        if (show && shown && cur_visible) || (!show && !shown) {
             return;
         }
 
@@ -687,6 +710,15 @@ impl NotchMotion {
         for (i, part) in visible_parts.into_iter().enumerate() {
             let start_y = -((8 + 5 * i).min(34) as f64);
             let delay = (i.min(6) as f64) * 0.014;
+            // A delayed tween sets its start value only when it begins: without this the lower
+            // rows showed in their final place, then jumped up and slid back down.
+            if delay > 0.0
+                && let Some(scene) = engine.scene_mut(holm_ui::SurfaceRole::OverlayNotch)
+                && let Some(mut t) = scene.nodes.get(part).map(|n| n.transform)
+            {
+                t.translate[1] = start_y as f32;
+                scene.set_transform(part, t);
+            }
             self.start_node_tween(
                 engine,
                 part,

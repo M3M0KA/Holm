@@ -37,6 +37,7 @@ use windows_sys::Win32::UI::HiDpi::{
     GetDpiForWindow, MDT_EFFECTIVE_DPI, SetProcessDpiAwarenessContext,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
     GetKeyState, ReleaseCapture, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE,
     VK_F11, VK_HOME, VK_LEFT, VK_MENU, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
     VK_LWIN, VK_RWIN,
@@ -69,6 +70,8 @@ use super::{
 };
 
 const WM_APP_WAKE: u32 = WM_APP + 1;
+/// `WM_MOUSELEAVE` (windows-sys keeps it under `Win32_UI_Controls`, a feature not enabled here).
+const WM_MOUSELEAVE: u32 = 0x02A3;
 const CF_UNICODETEXT: u32 = 13;
 
 #[repr(C)]
@@ -419,6 +422,8 @@ struct WindowUserData {
     min_size: Option<(u32, u32)>,
     fullscreen: Arc<AtomicBool>,
     pending: Arc<Mutex<VecDeque<HostEvent>>>,
+    /// The pointer is over the window and `WM_MOUSELEAVE` is armed.
+    pointer_inside: bool,
 }
 
 unsafe extern "system" fn wnd_proc(
@@ -539,14 +544,37 @@ unsafe extern "system" fn wnd_proc(
         WM_MOUSEMOVE => {
             let x = f64::from((lparam & 0xFFFF) as i16) / ud.scale;
             let y = f64::from(((lparam >> 16) & 0xFFFF) as i16) / ud.scale;
-            ud.pending
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .push_back(HostEvent::PointerMove {
+            let mut pending = ud.pending.lock().unwrap_or_else(|e| e.into_inner());
+            // Windows has no enter message: the first move is the enter, and it arms the leave.
+            // Without this pair the notch never opens on hover (X11 and Wayland send both).
+            if !ud.pointer_inside {
+                let mut track = TRACKMOUSEEVENT {
+                    cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                    dwFlags: TME_LEAVE,
+                    hwndTrack: hwnd,
+                    dwHoverTime: 0,
+                };
+                // SAFETY: `track` is a valid, correctly sized TRACKMOUSEEVENT for this window.
+                ud.pointer_inside = unsafe { TrackMouseEvent(&mut track) } != 0;
+                pending.push_back(HostEvent::PointerEnter {
                     role: ud.role,
                     x,
                     y,
                 });
+            }
+            pending.push_back(HostEvent::PointerMove {
+                role: ud.role,
+                x,
+                y,
+            });
+            0
+        }
+        WM_MOUSELEAVE => {
+            ud.pointer_inside = false;
+            ud.pending
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push_back(HostEvent::PointerLeave(ud.role));
             0
         }
         WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN => {
@@ -902,6 +930,7 @@ impl HostSession for Win32Session {
             min_size: spec.min_size,
             fullscreen: Arc::clone(&fullscreen_flag),
             pending: Arc::clone(&self.pending_events),
+            pointer_inside: false,
         });
         unsafe {
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(ud) as isize);

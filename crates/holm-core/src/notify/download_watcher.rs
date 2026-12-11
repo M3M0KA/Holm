@@ -151,7 +151,11 @@ impl DownloadWatcher {
             .spawn(move || {
                 let mut prev = snap;
                 let mut last_tick = Instant::now();
-                let poll_step = Duration::from_millis(25).min(tick);
+                // A scan opens every file in Downloads: at the former 25 ms that cost a third
+                // of a core with a few hundred files.
+                // shortcut: polls once per tick, switch to OS change notifications (as C#'s
+                // FileSystemWatcher) if downloads must show sooner or the folder is huge.
+                let poll_step = tick;
                 while running.load(Ordering::SeqCst) {
                     std::thread::sleep(poll_step);
                     if !running.load(Ordering::SeqCst) {

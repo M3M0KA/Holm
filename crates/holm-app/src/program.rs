@@ -337,6 +337,12 @@ pub fn resolve_render_backend(
     } else {
         holm_selftest_env
     };
+    // Windows draws on the CPU unless HOLM_GPU=1, as the C# build does: the wgpu path there
+    // paints the transparent areas black, lags behind window resizes (cut off or blurry) and
+    // holds about 140 MB more private memory.
+    if cfg!(target_os = "windows") && holm_gpu != Some("1") {
+        return RenderBackend::ForceCpu;
+    }
     RenderBackend::resolve(holm_gpu, holm_cpu, selftest_flag)
 }
 

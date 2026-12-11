@@ -440,6 +440,10 @@ impl UiEngine {
             let _ = screen.hide_from_capture(window, true);
         }
         let renderer = ActiveRenderer::new_for_window(self.backend, window, width, height, scale)?;
+        // Real windows only: headless (self-test) surfaces keep the 1x glyphs they compare with.
+        if window != NativeWindow::Headless {
+            crate::fonts::GlyphAtlas::set_raster_scale(scale);
+        }
         self.surfaces.insert(
             role,
             SurfaceState {
@@ -494,6 +498,9 @@ impl UiEngine {
             surf.width = width.max(1);
             surf.height = height.max(1);
             surf.scale = scale.max(0.5);
+            if surf.window != NativeWindow::Headless {
+                crate::fonts::GlyphAtlas::set_raster_scale(scale);
+            }
             surf.renderer.resize(width, height, scale)?;
         }
         Ok(())

@@ -315,6 +315,8 @@ pub struct AtlasEntry {
     pub top: i16,
 }
 
+static RASTER_SCALE_Q2: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(4);
+
 /// CPU-backed 8-bit greyscale A8 glyph atlas (`R8Unorm`) enforcing strictly unhinted
 /// greyscale rasterization (`hint = false`, `Format::Alpha`) with `1/4`-px horizontal
 /// subpixel quantization.
@@ -359,6 +361,16 @@ impl GlyphAtlas {
     }
 
     #[inline]
+    /// Device scale new glyphs are rasterized at (see `GlyphCacheKey::scale_q2`).
+    pub fn set_raster_scale(scale: f64) {
+        let q = (scale.clamp(0.5, 16.0) * 4.0).round() as u8;
+        RASTER_SCALE_Q2.store(q, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub fn raster_scale_q2() -> u8 {
+        RASTER_SCALE_Q2.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     pub fn quantize_subpixel_x_q2(x: f32) -> u8 {
         ((x.rem_euclid(1.0) * 4.0).floor() as u8).min(3)
     }
@@ -379,7 +391,7 @@ impl GlyphAtlas {
         }
 
         let font = registry.font_ref(key.font_id)?;
-        let size_px = (key.size_q4 as f32) * 0.25;
+        let size_px = (key.size_q4 as f32) * 0.25 * key.raster_scale();
         let subpixel_x = (key.subpixel_x_q2 as f32) * 0.25;
 
         let mut scaler = self

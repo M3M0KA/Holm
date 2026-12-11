@@ -1223,10 +1223,12 @@ fn draw_glyph_run(
             continue;
         }
 
-        let gx = g.x.floor() + entry.left as f32;
-        let gy = g.y.floor() - entry.top as f32;
-        let gw = entry.width as f32;
-        let gh = entry.height as f32;
+        // The atlas entry is in device pixels; the run's coordinates are logical.
+        let rs = g.glyph_key.raster_scale();
+        let gx = ((g.x * rs).floor() + entry.left as f32) / rs;
+        let gy = ((g.y * rs).floor() - entry.top as f32) / rs;
+        let gw = entry.width as f32 / rs;
+        let gh = entry.height as f32 / rs;
 
         let glyph_to_phys = transform * Affine2D::translate(gx, gy);
         let Some(phys_to_glyph) = glyph_to_phys.inverse() else {
@@ -1270,8 +1272,8 @@ fn draw_glyph_run(
                 if lx < 0.0 || lx >= gw || ly < 0.0 || ly >= gh {
                     continue;
                 }
-                let col = (lx.floor().max(0.0) as usize).min(ew - 1);
-                let row = (ly.floor().max(0.0) as usize).min(eh - 1);
+                let col = ((lx * rs).floor().max(0.0) as usize).min(ew - 1);
+                let row = ((ly * rs).floor().max(0.0) as usize).min(eh - 1);
 
                 let mut cov =
                     atlas.pixels[(entry_y + row) * atlas_w + entry_x + col] as f32 / 255.0;

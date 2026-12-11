@@ -166,6 +166,11 @@ impl TextEngine {
         style: &TextStyle,
         max_width: Option<f32>,
     ) -> TextLayout {
+        // shortcut: every text that exactly equals a catalog key is shown translated here, so
+        // the UI follows the Language setting without touching each call site. A user's own
+        // text that equals a key (a note that only says "Start") is translated too; wrap the
+        // call sites with `l10n::t` and drop this when that matters.
+        let text = crate::l10n::t(text);
         let max_advance = max_width.filter(|w| w.is_finite() && *w >= 0.0);
         let mut layout = self.build_parley_layout(text, style, max_advance);
         let mut final_text = text.to_string();
@@ -214,6 +219,8 @@ impl TextEngine {
         style: &TextStyle,
         max_width: Option<f32>,
     ) -> (f32, f32) {
+        // Measure what `layout_text` draws: the translated text.
+        let text = crate::l10n::t(text);
         let max_advance = max_width.filter(|w| w.is_finite() && *w >= 0.0);
         let layout = self.build_parley_layout(text, style, max_advance);
         let height = if let Some(max_lines) = style.max_lines {
@@ -327,16 +334,19 @@ impl TextEngine {
                 let run = glyph_run.run();
                 let font_id = self.registry.intern_font_data(run.font());
                 let size_q4 = GlyphAtlas::quantize_size_q4(run.font_size());
+                let scale_q2 = GlyphAtlas::raster_scale_q2();
+                let raster_scale = f32::from(scale_q2) * 0.25;
 
                 let mut glyphs = Vec::new();
                 for g in glyph_run.positioned_glyphs() {
                     let gid = u16::try_from(g.id).unwrap_or(0);
-                    let subpixel_x_q2 = GlyphAtlas::quantize_subpixel_x_q2(g.x);
+                    let subpixel_x_q2 = GlyphAtlas::quantize_subpixel_x_q2(g.x * raster_scale);
                     let glyph_key = GlyphCacheKey {
                         font_id,
                         glyph_id: gid,
                         size_q4,
                         subpixel_x_q2,
+                        scale_q2,
                     };
                     let _ = self.atlas.get_or_rasterize(&self.registry, glyph_key);
                     glyphs.push(PositionedGlyph {

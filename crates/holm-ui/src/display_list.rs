@@ -636,6 +636,15 @@ pub struct GlyphCacheKey {
     pub size_q4: u16,
     /// Horizontal subpixel phase `0..=3` (`1/4` px quantization).
     pub subpixel_x_q2: u8,
+    /// Device scale the glyph is rasterized at, in `1/4` steps (`4` = 100 %, `8` = 200 %), so
+    /// text stays sharp on scaled displays instead of being stretched from 1x.
+    pub scale_q2: u8,
+}
+
+impl GlyphCacheKey {
+    pub fn raster_scale(&self) -> f32 {
+        f32::from(self.scale_q2.max(1)) * 0.25
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]

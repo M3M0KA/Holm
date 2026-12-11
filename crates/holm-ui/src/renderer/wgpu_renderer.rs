@@ -1999,14 +1999,15 @@ impl WgpuRenderer {
                         if entry.width == 0 || entry.height == 0 {
                             continue;
                         }
-                        let gx = g.x.floor() + entry.left as f32;
-                        let gy = g.y.floor() - entry.top as f32;
+                        let rs = g.glyph_key.raster_scale();
+                        let gx = ((g.x * rs).floor() + entry.left as f32) / rs;
+                        let gy = ((g.y * rs).floor() - entry.top as f32) / rs;
                         let u0 = entry.x as f32 / atlas.width as f32;
                         let v0 = entry.y as f32 / atlas.height as f32;
                         let u1 = (entry.x as f32 + entry.width as f32) / atlas.width as f32;
                         let v1 = (entry.y as f32 + entry.height as f32) / atlas.height as f32;
                         instances.push(QuadInstance {
-                            dst_rect: [gx, gy, entry.width as f32, entry.height as f32],
+                            dst_rect: [gx, gy, entry.width as f32 / rs, entry.height as f32 / rs],
                             uv_rect: [u0, v0, u1, v1],
                             radii: [0.0; 4],
                             tint: color.to_rgba_f32(),

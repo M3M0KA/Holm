@@ -2535,7 +2535,10 @@ impl NotifyCenterController {
             })
             .collect();
         self.active_call = Calls::current(&sensor_uses).cloned();
-        self.dictation_listening = platform.dictation.reports_listening();
+        // `reports_listening` says whether the platform can report dictation, not that it is on.
+        // shortcut: Handy dictation is not started in the Rust build yet, so it never listens;
+        // wire `dictation.start` + `subscribe_listening_changed` when porting NotchWindow.Dictation.cs.
+        self.dictation_listening = false;
 
         let fg = platform
             .foreground

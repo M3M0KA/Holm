@@ -394,6 +394,8 @@ pub fn run_with_args(cli: CliArgs) -> ExitCode {
     AppSettings::set_read_only(cli.selftest.is_some());
     let settings = AppSettings::load();
     crate::l10n::L10n::initialize(Some(settings.language.as_str()));
+    // Text layout shows every catalog key translated; the call sites stay plain English.
+    holm_ui::l10n::set_translator(crate::l10n::L10n::t);
     let holm_gpu = std::env::var("HOLM_GPU").ok();
     let holm_cpu = std::env::var("HOLM_CPU").ok();
     let holm_selftest_env = std::env::var("HOLM_SELFTEST").ok();

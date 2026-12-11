@@ -2544,7 +2544,8 @@ impl NotifyCenterController {
             .foreground
             .read(fg_bounds.0, fg_bounds.1, fg_bounds.2, fg_bounds.3);
         self.foreground_fullscreen = fg.fullscreen;
-        self.foreground_browser = Browsers::is(&fg.process_name);
+        // As C#: only a maximized browser makes the notch small.
+        self.foreground_browser = fg.maximized && Browsers::is(&fg.process_name);
     }
 
     pub fn drain_outage_events(&mut self, now_s: f64, motion: &mut MotionScheduler) -> bool {

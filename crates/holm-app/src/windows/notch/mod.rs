@@ -519,7 +519,11 @@ impl NotchWindow {
         inp.message_count = self.notify.inbox.unread_count() + sharing.unread_chat_count();
         inp.has_update_notification = self.notify.available_update.is_some();
         inp.sensors_in_use = self.notify.sensor_activities.len();
-        inp.browser_in_front = self.notify.foreground_browser;
+        // As C# (`_settings.HideOverBrowsers && front.Maximized && IsBrowser`); the self-test
+        // must not depend on which window happens to be in front.
+        inp.browser_in_front = !self.selftest_mode
+            && state.settings.hide_over_browsers
+            && self.notify.foreground_browser;
         inp.hidden_for_fullscreen = hidden_fullscreen;
         inp.instrument_look = state.look.instrument;
         inp.mini_idle = state.settings.mini_idle;

@@ -1803,6 +1803,9 @@ fn beam_text_rejects_whitespace_only_and_cleans_temp_file_on_beam_off() {
         fs::read_dir(&beam_dir)
             .unwrap()
             .flatten()
+            // Only Beam's own files: on Windows this folder (%TEMP%\Holm\Beam) is shared with
+            // other tests, which leave their own .txt files there.
+            .filter(|e| e.file_name().to_string_lossy().starts_with("beam-text-"))
             .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("txt"))
             .count()
     };

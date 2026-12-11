@@ -1,6 +1,7 @@
 //! Custom GPU-accelerated (`wgpu`) and CPU-fallback (`tiny-skia` + `softbuffer` / `x11rb`)
 //! retained 2D UI engine (`holm-ui`).
 
+pub mod l10n;
 pub mod adapters;
 pub mod controls;
 pub mod display_list;

@@ -170,7 +170,7 @@ impl TextEngine {
         // the UI follows the Language setting without touching each call site. A user's own
         // text that equals a key (a note that only says "Start") is translated too; wrap the
         // call sites with `l10n::t` and drop this when that matters.
-        let text = crate::l10n::t(text);
+        let text = &*crate::l10n::t(text);
         let max_advance = max_width.filter(|w| w.is_finite() && *w >= 0.0);
         let mut layout = self.build_parley_layout(text, style, max_advance);
         let mut final_text = text.to_string();
@@ -220,7 +220,7 @@ impl TextEngine {
         max_width: Option<f32>,
     ) -> (f32, f32) {
         // Measure what `layout_text` draws: the translated text.
-        let text = crate::l10n::t(text);
+        let text = &*crate::l10n::t(text);
         let max_advance = max_width.filter(|w| w.is_finite() && *w >= 0.0);
         let layout = self.build_parley_layout(text, style, max_advance);
         let height = if let Some(max_lines) = style.max_lines {

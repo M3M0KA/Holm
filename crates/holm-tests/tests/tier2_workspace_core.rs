@@ -229,8 +229,9 @@ fn f01_t2_05_shared_tools_scripts_preserved_for_dual_stack_comparison() {
             "-B",
             "-m",
             "py_compile",
-            compare_py.to_str().unwrap(),
-            icon_build_py.to_str().unwrap(),
+            // Relative: a `\\?\` root makes Python build an invalid pycache path on Windows.
+            "tools/selftest/compare.py",
+            "tools/icon-font/build.py",
         ])
         .current_dir(&root)
         .output()

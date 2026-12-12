@@ -473,7 +473,7 @@ impl AppSettings {
         }
         SecurityGuards::set_private_permissions(&path);
         match fs::read_to_string(&path) {
-            Ok(json) => match serde_json::from_str::<Self>(&json) {
+            Ok(json) => match serde_json::from_str::<Self>(json.trim_start_matches('\u{feff}')) {
                 Ok(settings) => settings,
                 Err(e) => {
                     Diag::log_in(

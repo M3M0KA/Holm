@@ -390,12 +390,17 @@ pub fn run_with_args(cli: CliArgs) -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
+    // The release build aborts on a panic: write it to error.log first.
+    std::panic::set_hook(Box::new(|info| Diag::error(&format!("Panic: {info}"))));
     holm_core::ensure_rustls_provider();
     AppSettings::set_read_only(cli.selftest.is_some());
     let settings = AppSettings::load();
     crate::l10n::L10n::initialize(Some(settings.language.as_str()));
     // Text layout shows every catalog key translated; the call sites stay plain English.
-    holm_ui::l10n::set_translator(crate::l10n::L10n::t);
+    // Not in a self-test: its checks read the English labels.
+    if cli.selftest.is_none() {
+        holm_ui::l10n::set_translator(crate::l10n::L10n::t);
+    }
     let holm_gpu = std::env::var("HOLM_GPU").ok();
     let holm_cpu = std::env::var("HOLM_CPU").ok();
     let holm_selftest_env = std::env::var("HOLM_SELFTEST").ok();

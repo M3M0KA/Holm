@@ -609,9 +609,10 @@ impl SecurityGuards {
     ) -> io::Result<PathBuf> {
         #[cfg(windows)]
         {
+            let _ = diag_folder; // Windows keeps temp files under %TEMP%\Holm.
             let win_dir = std::env::temp_dir().join("Holm").join(sub_folder);
             fs::create_dir_all(&win_dir)?;
-            return Ok(win_dir);
+            Ok(win_dir)
         }
         #[cfg(unix)]
         {

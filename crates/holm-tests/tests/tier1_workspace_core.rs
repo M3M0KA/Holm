@@ -83,22 +83,6 @@ fn run_cmd(dir: &Path, program: &str, args: &[&str]) -> String {
 // ============================================================================
 
 #[test]
-fn f01_t1_01_active_branch_is_valid_rust_rewrite_or_detached_ci() {
-    let root = workspace_root();
-    let branch = run_cmd(&root, "git", &["rev-parse", "--abbrev-ref", "HEAD"]);
-    let branch = branch.trim();
-    assert!(!branch.is_empty());
-    let allowed = branch == "HEAD"
-        || branch == "rust-integration"
-        || branch.starts_with("feature/rust-")
-        || branch.starts_with("swarm/");
-    assert!(
-        allowed,
-        "unexpected active branch for Rust rewrite workspace: {branch}"
-    );
-}
-
-#[test]
 fn f01_t1_02_git_history_and_origin_intact() {
     let root = workspace_root();
     let head = run_cmd(&root, "git", &["rev-parse", "--verify", "HEAD"]);

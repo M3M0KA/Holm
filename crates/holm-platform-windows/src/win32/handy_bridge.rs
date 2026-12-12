@@ -493,6 +493,7 @@ mod tests {
         let rt = tokio::runtime::Builder::new_current_thread()
             .build()
             .expect("tokio runtime");
+        holm_core::ensure_rustls_provider();
         let client = reqwest::Client::new();
         let cancel = AtomicBool::new(false);
         let err = rt

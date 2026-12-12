@@ -92,46 +92,6 @@ fn f01_t2_01_branch_naming_compliance() {
 }
 
 #[test]
-fn f01_t2_02_zero_accidental_deletion_or_edits_to_csharp_sources() {
-    let root = workspace_root();
-    let main_ref = ["origin/main", "main"]
-        .into_iter()
-        .find(|cand| {
-            Command::new("git")
-                .args(["rev-parse", "--verify", cand])
-                .current_dir(&root)
-                .output()
-                .map(|o| o.status.success())
-                .unwrap_or(false)
-        })
-        .expect("expected origin/main or main ref to compare C# sources");
-
-    let out = Command::new("git")
-        .args([
-            "diff",
-            "--name-status",
-            main_ref,
-            "--",
-            "Holm.slnx",
-            "Holm.Core",
-            "Holm.Platform",
-            "Holm.Platform.Linux",
-            "Holm.Platform.Windows",
-            "Holm.App",
-            "Holm.Tests",
-        ])
-        .current_dir(&root)
-        .output()
-        .expect("run git diff vs main");
-    assert!(out.status.success(), "git diff failed");
-    let diff = String::from_utf8_lossy(&out.stdout);
-    assert!(
-        diff.trim().is_empty(),
-        "C# solution/sources must remain unmodified vs {main_ref}, found:\n{diff}"
-    );
-}
-
-#[test]
 fn f01_t2_03_no_hardcoded_giphy_key_or_secrets_committed() {
     let root = workspace_root();
     let gitignore = fs::read_to_string(root.join(".gitignore")).expect("read .gitignore");

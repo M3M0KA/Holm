@@ -1032,7 +1032,7 @@ fn settings_groups_capability_gating_mute_sync_autostart_and_reset_position() {
     let _spring_guard = SPRING_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
 
     let groups_unsup = build_settings_groups_with_caps(true, false, false);
-    assert_eq!(groups_unsup.len(), 6);
+    assert_eq!(groups_unsup.len(), 7);
     assert!(
         !groups_unsup[1]
             .switches
@@ -1181,7 +1181,7 @@ fn start_page_reorder_hide_swap_tools_reset_and_live_preview() {
 #[test]
 fn design_page_24_designs_import_json_accent_custom_hex_and_ai_prompt() {
     let _ro = ReadOnlySettingsGuard::new();
-    assert_eq!(Designs::built_in().len(), 24, "must cover all 24 built-in designs");
+    assert_eq!(Designs::built_in().len(), 25, "must cover all 25 built-in designs");
 
     let (mut ev_loop, mut reg, _, _) =
         make_tracked_env(AppSettings::default(), PlatformServices::none());

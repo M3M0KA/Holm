@@ -286,7 +286,7 @@ fn integration_program_selftest_bootstrap_and_assets_state_qr_sanity() {
     );
     assert!(needed_window_height(shape.height, shape.scale) >= shape.height);
     assert!(hit_region_rect(560.0, shape.width, shape.height, shape.scale, 1.0).width > 0);
-    assert_eq!(ActiveTool::PRODUCTIVITY_TOOLS.len(), 8);
+    assert_eq!(ActiveTool::PRODUCTIVITY_TOOLS.len(), 10);
 
     // Lock release verification
     let lock = SingleInstanceLock::acquire_in(data_dir.path(), false).unwrap();

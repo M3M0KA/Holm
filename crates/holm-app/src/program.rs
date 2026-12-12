@@ -391,7 +391,11 @@ pub fn run_with_args(cli: CliArgs) -> ExitCode {
     }
 
     // The release build aborts on a panic: write it to error.log first.
-    std::panic::set_hook(Box::new(|info| Diag::error(&format!("Panic: {info}"))));
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        Diag::error(&format!("Panic: {info}"));
+        default_hook(info);
+    }));
     holm_core::ensure_rustls_provider();
     AppSettings::set_read_only(cli.selftest.is_some());
     let settings = AppSettings::load();

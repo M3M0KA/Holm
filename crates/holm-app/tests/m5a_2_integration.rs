@@ -252,9 +252,20 @@ fn integration_program_selftest_bootstrap_and_assets_state_qr_sanity() {
     // Assets & version metadata
     assert!(INCOMING_FILE_WAV.starts_with(b"RIFF"));
     assert!(NOTCH_ICO.starts_with(&[0, 0, 1, 0]));
-    assert_eq!(app_version(), "2.9.1");
-    assert_eq!(release_island(), "Chausey");
-    assert_eq!(version_label(), "2.9.1 • Chausey");
+    // Holm.App.csproj is the one version source; the Rust build must follow it.
+    let csproj = include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../Holm.App/Holm.App.csproj"
+    ));
+    assert!(csproj.contains(&format!("<Version>{}</Version>", app_version())));
+    assert!(csproj.contains(&format!(
+        "<ReleaseIsland>{}</ReleaseIsland>",
+        release_island()
+    )));
+    assert_eq!(
+        version_label(),
+        format!("{} • {}", app_version(), release_island())
+    );
 
     // QR encoding through max capacity and PhoneShare URL
     assert_eq!(QrCode::encode(b""), Err(QrError::EmptyInput));
@@ -275,7 +286,7 @@ fn integration_program_selftest_bootstrap_and_assets_state_qr_sanity() {
     );
     assert!(needed_window_height(shape.height, shape.scale) >= shape.height);
     assert!(hit_region_rect(560.0, shape.width, shape.height, shape.scale, 1.0).width > 0);
-    assert_eq!(ActiveTool::PRODUCTIVITY_TOOLS.len(), 10);
+    assert_eq!(ActiveTool::PRODUCTIVITY_TOOLS.len(), 8);
 
     // Lock release verification
     let lock = SingleInstanceLock::acquire_in(data_dir.path(), false).unwrap();

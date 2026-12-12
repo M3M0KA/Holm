@@ -511,6 +511,11 @@ pub struct AppVolumes {
     inner: Mutex<AppVolumesInner>,
 }
 
+// SAFETY: built in the MTA (`ComGuard::enter_mta`); CoreAudio session objects and our own
+// notification objects are free-threaded, and the mutable state sits behind `inner`'s Mutex.
+unsafe impl Send for AppVolumes {}
+unsafe impl Sync for AppVolumes {}
+
 impl AppVolumes {
     pub fn new(
         capture_device_id: Option<&str>,

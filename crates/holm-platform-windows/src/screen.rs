@@ -100,7 +100,7 @@ impl WindowsScreenPlatform {
         if ok == 0 {
             return None;
         }
-        for chunk in bgra.chunks_exact_mut(4) {
+        for chunk in bgra.as_chunks_mut::<4>().0 {
             chunk[3] = 0xFF;
         }
         Some(ScreenImage {

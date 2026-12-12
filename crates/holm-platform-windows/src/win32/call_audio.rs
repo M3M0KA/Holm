@@ -33,7 +33,7 @@ use crate::win32::volume_service::{
 };
 
 #[repr(C)]
-struct AudioClientProperties {
+pub struct AudioClientProperties {
     size: u32,
     is_offload: i32,
     category: i32,
@@ -374,7 +374,7 @@ fn read_capture_loop(
         let mut packet = capture.get_next_packet_size()?;
         while packet > 0 && !stop.is_stopped() {
             let (data, frames, flags) = capture.get_buffer()?;
-            let release_hr = (|| {
+            let release_hr = {
                 let count = frames as usize;
                 if count > 0 {
                     if (flags & AUDCLNT_BUFFERFLAGS_SILENT) != 0 || data.is_null() {
@@ -399,7 +399,7 @@ fn read_capture_loop(
                     }
                 }
                 capture.release_buffer(frames)
-            })();
+            };
             check(release_hr)?;
             packet = capture.get_next_packet_size()?;
         }

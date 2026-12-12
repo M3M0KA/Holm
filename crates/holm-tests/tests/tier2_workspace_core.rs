@@ -11,6 +11,8 @@
 //! - Feature #8 (`T2-08-01`..`T2-08-16`): System & online monitors boundaries
 //! - Feature #9 (`T2-09-01`..`T2-09-09`): Notifications & updates core boundaries
 
+// Some imports are only used by the Unix-only cases.
+#![cfg_attr(windows, allow(unused_imports))]
 use std::fs::{self, File};
 use std::io::{self, Cursor};
 use std::net::{IpAddr, TcpListener};

@@ -2,7 +2,7 @@
 //! GitHub release installer download (`HandyBridge.cs`).
 
 use std::ffi::c_void;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, OpenOptions};
 use std::io::{Read, Seek, Write};
 use std::mem::size_of;
 use std::os::windows::fs::OpenOptionsExt;
@@ -130,8 +130,10 @@ fn query_reg_string(key: &RegKey, name: &str) -> Option<String> {
     }
     let used = (cb_data as usize).min(bytes.len());
     let wide: Vec<u16> = bytes[..used]
-        .chunks_exact(2)
-        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|c| u16::from_le_bytes(*c))
         .collect();
     Some(from_wide_nul(&wide))
 }

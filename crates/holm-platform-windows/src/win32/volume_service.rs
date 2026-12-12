@@ -460,6 +460,8 @@ impl Drop for PropVariantGuard {
     }
 }
 
+/// # Safety
+/// `ptr` is null or points to a NUL-terminated UTF-16 string.
 pub unsafe fn wide_ptr_to_string(ptr: *const u16) -> String {
     if ptr.is_null() {
         return String::new();
@@ -475,6 +477,8 @@ pub unsafe fn wide_ptr_to_string(ptr: *const u16) -> String {
     String::from_utf16_lossy(slice)
 }
 
+/// # Safety
+/// `ptr` is null or a NUL-terminated UTF-16 string from `CoTaskMemAlloc`; it is freed here.
 pub unsafe fn wide_from_cotaskmem(ptr: *mut u16) -> Option<String> {
     if ptr.is_null() {
         return None;

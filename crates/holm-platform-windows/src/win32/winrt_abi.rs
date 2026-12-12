@@ -6,6 +6,7 @@
 //! `Windows.Media.Ocr`, `Windows.Graphics.Imaging`, `Windows.Storage`,
 //! `Windows.UI.Notifications.Management`, `Windows.Networking.Connectivity`).
 
+#![allow(non_upper_case_globals)] // WinRT enum values keep their Windows names.
 #![allow(
     non_snake_case,
     non_camel_case_types,
@@ -810,6 +811,8 @@ pub struct IBufferByteAccess_Vtbl {
     pub Buffer: unsafe extern "system" fn(*mut c_void, *mut *mut u8) -> HRESULT,
 }
 impl IBufferByteAccess {
+    /// # Safety
+    /// The pointer is valid only while the buffer object is alive.
     pub unsafe fn Buffer(&self) -> Result<*mut u8> {
         unsafe {
             let mut p = ptr::null_mut();
@@ -1101,26 +1104,6 @@ impl RuntimeType for GlobalSystemMediaTransportControlsSessionPlaybackStatus {
     const SIGNATURE: ConstBuffer = ConstBuffer::from_slice(
         b"enum(Windows.Media.Control.GlobalSystemMediaTransportControlsSessionPlaybackStatus;i4)",
     );
-}
-
-macro_rules! winrt_event_args {
-    ($name:ident, $iface:ident, $iid:literal, $rt_name:literal) => {
-        define_interface!($iface, paste_vtbl!($iface), $iid);
-        #[repr(transparent)]
-        #[derive(Clone, Debug, Eq, PartialEq)]
-        pub struct $name(IUnknown);
-        interface_hierarchy!($name, IUnknown, IInspectable);
-        unsafe impl Interface for $name {
-            type Vtable = IInspectable_Vtbl;
-            const IID: GUID = <$iface as Interface>::IID;
-        }
-        impl RuntimeName for $name {
-            const NAME: &'static str = $rt_name;
-        }
-        impl RuntimeType for $name {
-            const SIGNATURE: ConstBuffer = ConstBuffer::for_class::<Self, $iface>();
-        }
-    };
 }
 
 // Explicit event-arg structs (no macro paste crate needed)
@@ -4764,4 +4747,137 @@ impl MediaCapture {
     pub fn Close(&self) -> Result<()> {
         Interface::cast::<IClosable>(self)?.Close()
     }
+}
+
+// Interfaces used as default interfaces of runtime classes above (`for_class`).
+impl RuntimeType for IAdaptiveNotificationText {
+    const SIGNATURE: ConstBuffer = ConstBuffer::for_interface::<Self>();
+}
+
+impl RuntimeType for IBitmapDecoder {
+    const SIGNATURE: ConstBuffer = ConstBuffer::for_interface::<Self>();
+}
+
+impl RuntimeType for ICurrentSessionChangedEventArgs {
+    const SIGNATURE: ConstBuffer = ConstBuffer::for_interface::<Self>();
+}
+
+impl RuntimeType for IGeoposition {
+    const SIGNATURE: ConstBuffer = ConstBuffer::for_interface::<Self>();
+}
+
+impl RuntimeType for IGlobalSystemMediaTransportControlsSession {
+    const SIGNATURE: ConstBuffer = ConstBuffer::for_interface::<Self>();
+}
+
+impl RuntimeType for IGlobalSystemMediaTransportControlsSessionManager {
+    const SIGNATURE: ConstBuffer = ConstBuffer::for_interface::<Self>();
+}
+
+impl RuntimeType for IGlobalSystemMediaTransportControlsSessionMediaProperties {
+    const SIGNATURE: ConstBuffer = ConstBuffer::for_interface::<Self>();
+}
+
+impl RuntimeType for IMediaPropertiesChangedEventArgs {
+    const SIGNATURE: ConstBuffer = ConstBuffer::for_interface::<Self>();
+}
+
+impl RuntimeType for IOcrLine {
+    const SIGNATURE: ConstBuffer = ConstBuffer::for_interface::<Self>();
+}
+
+impl RuntimeType for IOcrResult {
+    const SIGNATURE: ConstBuffer = ConstBuffer::for_interface::<Self>();
+}
+
+impl RuntimeType for IPlaybackInfoChangedEventArgs {
+    const SIGNATURE: ConstBuffer = ConstBuffer::for_interface::<Self>();
+}
+
+impl RuntimeType for IRadio {
+    const SIGNATURE: ConstBuffer = ConstBuffer::for_interface::<Self>();
+}
+
+impl RuntimeType for ISessionsChangedEventArgs {
+    const SIGNATURE: ConstBuffer = ConstBuffer::for_interface::<Self>();
+}
+
+impl RuntimeType for ISoftwareBitmap {
+    const SIGNATURE: ConstBuffer = ConstBuffer::for_interface::<Self>();
+}
+
+impl RuntimeType for IStorageFile {
+    const SIGNATURE: ConstBuffer = ConstBuffer::for_interface::<Self>();
+}
+
+impl RuntimeType for ITimelinePropertiesChangedEventArgs {
+    const SIGNATURE: ConstBuffer = ConstBuffer::for_interface::<Self>();
+}
+
+impl RuntimeType for IUserNotification {
+    const SIGNATURE: ConstBuffer = ConstBuffer::for_interface::<Self>();
+}
+
+impl RuntimeType for IUserNotificationChangedEventArgs {
+    const SIGNATURE: ConstBuffer = ConstBuffer::for_interface::<Self>();
+}
+
+impl RuntimeType for IUserNotificationListener {
+    const SIGNATURE: ConstBuffer = ConstBuffer::for_interface::<Self>();
+}
+
+impl RuntimeType for IBitmapBuffer {
+    const SIGNATURE: ConstBuffer = ConstBuffer::for_interface::<Self>();
+}
+
+impl RuntimeType for IDeviceInformation {
+    const SIGNATURE: ConstBuffer = ConstBuffer::for_interface::<Self>();
+}
+
+impl RuntimeType for IEnclosureLocation {
+    const SIGNATURE: ConstBuffer = ConstBuffer::for_interface::<Self>();
+}
+
+impl RuntimeType for IMediaCapture {
+    const SIGNATURE: ConstBuffer = ConstBuffer::for_interface::<Self>();
+}
+
+impl RuntimeType for IMediaCaptureInitializationSettings {
+    const SIGNATURE: ConstBuffer = ConstBuffer::for_interface::<Self>();
+}
+
+impl RuntimeType for IMediaFrameArrivedEventArgs {
+    const SIGNATURE: ConstBuffer = ConstBuffer::for_interface::<Self>();
+}
+
+impl RuntimeType for IMediaFrameFormat {
+    const SIGNATURE: ConstBuffer = ConstBuffer::for_interface::<Self>();
+}
+
+impl RuntimeType for IMediaFrameReader {
+    const SIGNATURE: ConstBuffer = ConstBuffer::for_interface::<Self>();
+}
+
+impl RuntimeType for IMediaFrameReference {
+    const SIGNATURE: ConstBuffer = ConstBuffer::for_interface::<Self>();
+}
+
+impl RuntimeType for IMediaFrameSource {
+    const SIGNATURE: ConstBuffer = ConstBuffer::for_interface::<Self>();
+}
+
+impl RuntimeType for IMediaFrameSourceInfo {
+    const SIGNATURE: ConstBuffer = ConstBuffer::for_interface::<Self>();
+}
+
+impl RuntimeType for IMediaRatio {
+    const SIGNATURE: ConstBuffer = ConstBuffer::for_interface::<Self>();
+}
+
+impl RuntimeType for IVideoMediaFrame {
+    const SIGNATURE: ConstBuffer = ConstBuffer::for_interface::<Self>();
+}
+
+impl RuntimeType for IVideoMediaFrameFormat {
+    const SIGNATURE: ConstBuffer = ConstBuffer::for_interface::<Self>();
 }

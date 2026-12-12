@@ -46,8 +46,19 @@ mod tests {
 
     #[test]
     fn version_and_release_island_match_csproj() {
-        assert_eq!(app_version(), "2.9.1");
-        assert_eq!(release_island(), "Chausey");
-        assert_eq!(version_label(), "2.9.1 • Chausey");
+        // Holm.App.csproj is the one version source; the Rust build must follow it.
+        let csproj = include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../Holm.App/Holm.App.csproj"
+        ));
+        assert!(csproj.contains(&format!("<Version>{}</Version>", app_version())));
+        assert!(csproj.contains(&format!(
+            "<ReleaseIsland>{}</ReleaseIsland>",
+            release_island()
+        )));
+        assert_eq!(
+            version_label(),
+            format!("{} • {}", app_version(), release_island())
+        );
     }
 }

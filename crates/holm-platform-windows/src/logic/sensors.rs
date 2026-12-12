@@ -153,7 +153,7 @@ pub fn active_sensor_entries(
     entries: &[SensorEntry],
     is_running: impl Fn(&str, Timestamp) -> bool,
     now: Timestamp,
-    exe_name: impl Fn(&str) -> String,
+    mut exe_name: impl FnMut(&str) -> String,
 ) -> Vec<SensorUse> {
     let mut out = Vec::new();
     for entry in entries {

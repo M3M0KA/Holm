@@ -277,7 +277,7 @@ fn normalize_lexical_abs(path: &Path) -> io::Result<PathBuf> {
 fn is_strict_descendant(path: &Path, root: &Path) -> bool {
     #[cfg(windows)]
     {
-        let mut p_str = path.to_string_lossy().to_lowercase();
+        let p_str = path.to_string_lossy().to_lowercase();
         let mut r_str = root.to_string_lossy().to_lowercase();
         if !r_str.ends_with('\\') && !r_str.ends_with('/') {
             r_str.push(std::path::MAIN_SEPARATOR);

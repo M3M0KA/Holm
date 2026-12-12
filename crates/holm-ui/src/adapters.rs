@@ -30,6 +30,8 @@ pub fn native_window_from_rwh(
             hwnd: h.hwnd,
             hinstance: h.hinstance,
         }),
+        // c_ulong is u64 on Linux and u32 on Windows, so the casts are needed on one side only.
+        #[allow(clippy::unnecessary_cast)]
         RawWindowHandle::Xlib(h) => NonZeroU32::new(h.window as u32).map(|window| NativeWindow::X11 {
             window,
             visual_id: (h.visual_id != 0).then_some(h.visual_id as u32),

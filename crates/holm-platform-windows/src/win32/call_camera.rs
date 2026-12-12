@@ -152,7 +152,7 @@ impl WindowsCallCamera {
         let shared = Arc::new(CameraShared::new());
         let shared_cb = Arc::clone(&shared);
         let token = reader
-            .FrameArrived(&TypedEventHandler::new(move |sender, _| {
+            .FrameArrived(&TypedEventHandler::new(move |sender: windows_core::Ref<'_, MediaFrameReader>, _| {
                 if shared_cb.disposed.load(Ordering::Acquire) {
                     return Ok(());
                 }

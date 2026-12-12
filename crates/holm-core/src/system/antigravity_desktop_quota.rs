@@ -273,16 +273,16 @@ fn is_desktop_server(pid: u32, descriptor_written: Timestamp) -> bool {
     }
 
     unsafe extern "system" {
-        fn OpenProcess(access: u32, inherit_handle: i32, pid: u32) -> isize;
-        fn CloseHandle(handle: isize) -> i32;
+        fn OpenProcess(access: u32, inherit_handle: i32, pid: u32) -> *mut core::ffi::c_void;
+        fn CloseHandle(handle: *mut core::ffi::c_void) -> i32;
         fn QueryFullProcessImageNameW(
-            process: isize,
+            process: *mut core::ffi::c_void,
             flags: u32,
             exe_name: *mut u16,
             size: *mut u32,
         ) -> i32;
         fn GetProcessTimes(
-            process: isize,
+            process: *mut core::ffi::c_void,
             creation_time: *mut FileTime,
             exit_time: *mut FileTime,
             kernel_time: *mut FileTime,
@@ -292,7 +292,7 @@ fn is_desktop_server(pid: u32, descriptor_written: Timestamp) -> bool {
 
     unsafe {
         let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-        if handle == 0 {
+        if handle.is_null() {
             return false;
         }
         let mut buf = vec![0u16; 1024];

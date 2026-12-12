@@ -416,7 +416,7 @@ impl CameraActivity {
         let hr = unsafe { create_monitor(Interface::as_raw(&callback), &mut raw_monitor) };
         if !hr.is_ok() || raw_monitor.is_null() {
             unsafe {
-                mf_shutdown();
+                let _ = mf_shutdown();
             }
             return Err(if hr.is_ok() { HRESULT(-2147467259) } else { hr });
         }
@@ -463,7 +463,7 @@ impl CameraActivity {
                 drop(mon);
             }
             unsafe {
-                (inner.mf_shutdown)();
+                let _ = (inner.mf_shutdown)();
             }
         }
     }

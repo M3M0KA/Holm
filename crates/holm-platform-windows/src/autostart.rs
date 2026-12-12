@@ -99,8 +99,10 @@ fn query_reg_string(key: &RegKey, name: &str) -> Option<String> {
     }
     let used = (cb_data as usize).min(bytes.len());
     let wide: Vec<u16> = bytes[..used]
-        .chunks_exact(2)
-        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|c| u16::from_le_bytes(*c))
         .collect();
     Some(from_wide_nul(&wide))
 }

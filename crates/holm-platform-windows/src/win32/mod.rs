@@ -1,4 +1,6 @@
 //! Windows-only Win32, COM, WinRT, CoreAudio, SetupDi, and DPAPI subsystems.
+// HWND, HKEY and HANDLE arguments are opaque handles handed to Win32, never dereferenced here.
+#![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 pub mod app_volumes;
 pub mod async_bridge;

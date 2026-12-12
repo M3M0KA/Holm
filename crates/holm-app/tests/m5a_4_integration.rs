@@ -19,7 +19,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Once};
 use std::time::Duration;
 
-use holm_app::assets::version_label;
+use holm_app::assets::{release_island, version_label};
 use holm_app::host::headless::HeadlessHostDriver;
 use holm_app::host::{
     DragOutcome, FilePickerOptions, HostBackendKind, HostClipboard, HostError, HostEvent,
@@ -794,7 +794,7 @@ fn hub_shell_navigation_badges_apply_reset_modals_and_close_cleanup() {
             expected_geom.height.round() as u32
         ))
     );
-    assert!(version_label().contains("Chausey"));
+    assert!(version_label().contains(release_island()));
 
     // Verify sidebar shows unread ("3") and incoming ("2") badges, and social pages_shown recorded "chat"
     {
@@ -1032,17 +1032,16 @@ fn settings_groups_capability_gating_mute_sync_autostart_and_reset_position() {
     let _spring_guard = SPRING_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
 
     let groups_unsup = build_settings_groups_with_caps(true, false, false);
-    assert_eq!(groups_unsup.len(), 7);
-    assert_eq!(groups_unsup[1].id, "winter");
+    assert_eq!(groups_unsup.len(), 6);
     assert!(
-        !groups_unsup[2]
+        !groups_unsup[1]
             .switches
             .iter()
             .any(|r| r.key == SettingKey::NotchOnlyPopups),
         "NotchOnlyPopups must be hidden when media_keys unsupported"
     );
     assert!(
-        !groups_unsup[6]
+        !groups_unsup[5]
             .switches
             .iter()
             .any(|r| r.key == SettingKey::WeatherAutoLocation),
@@ -1050,15 +1049,15 @@ fn settings_groups_capability_gating_mute_sync_autostart_and_reset_position() {
     );
 
     let groups_sup = build_settings_groups_with_caps(true, true, true);
-    assert!(groups_sup[2]
+    assert!(groups_sup[1]
         .switches
         .iter()
         .any(|r| r.key == SettingKey::NotchOnlyPopups));
-    assert!(groups_sup[6]
+    assert!(groups_sup[5]
         .switches
         .iter()
         .any(|r| r.key == SettingKey::WeatherAutoLocation));
-    assert_eq!(build_start_page_switches().len(), 5);
+    assert_eq!(build_start_page_switches().len(), 3);
 
     // Live sync with NotchWindow + Autostart + ResetPosition
     let autostart = Arc::new(MockAutostart::new(false));
@@ -1182,7 +1181,7 @@ fn start_page_reorder_hide_swap_tools_reset_and_live_preview() {
 #[test]
 fn design_page_24_designs_import_json_accent_custom_hex_and_ai_prompt() {
     let _ro = ReadOnlySettingsGuard::new();
-    assert_eq!(Designs::built_in().len(), 25, "must cover all 25 built-in designs");
+    assert_eq!(Designs::built_in().len(), 24, "must cover all 24 built-in designs");
 
     let (mut ev_loop, mut reg, _, _) =
         make_tracked_env(AppSettings::default(), PlatformServices::none());

@@ -187,8 +187,10 @@ fn disk_of(volume: STORAGE_DEVICE_NUMBER) -> Option<u32> {
             continue;
         }
         let wide: Vec<u16> = detail[4..]
-            .chunks_exact(2)
-            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_le_bytes(*c))
             .take_while(|&ch| ch != 0)
             .collect();
         let path = String::from_utf16_lossy(&wide);

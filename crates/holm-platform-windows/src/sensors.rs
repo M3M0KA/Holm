@@ -54,6 +54,7 @@ impl Drop for EventHandle {
     }
 }
 
+#[derive(Default)]
 struct SensorSharedState {
     exe_names: ExeNameCache,
     observed_live_cameras: HashSet<String>,
@@ -64,22 +65,6 @@ struct SensorSharedState {
     mic_due: Option<Instant>,
     settle_due: Option<Instant>,
     verify_due: Option<Instant>,
-}
-
-impl Default for SensorSharedState {
-    fn default() -> Self {
-        Self {
-            exe_names: ExeNameCache::default(),
-            observed_live_cameras: HashSet::new(),
-            live_microphone: None,
-            live_camera: None,
-            uses: Vec::new(),
-            in_use: Vec::new(),
-            mic_due: None,
-            settle_due: None,
-            verify_due: None,
-        }
-    }
 }
 
 struct MonitorRuntime {

@@ -234,7 +234,7 @@ impl ScreenGrabber for WindowsScreenGrabber {
         if lines == 0 {
             return None;
         }
-        for chunk in pixels.chunks_exact_mut(4) {
+        for chunk in pixels.as_chunks_mut::<4>().0 {
             chunk[3] = 0xFF;
         }
         Some(ScreenImage {

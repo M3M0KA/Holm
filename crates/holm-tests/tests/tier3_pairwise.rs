@@ -4,6 +4,8 @@
 //! `holm-platform-linux`, `holm-platform-windows`, `holm-ui`, and `holm-app` via public APIs,
 //! real `holm-app` subprocesses, `HeadlessHostDriver`/`CustomClipboardDriver`, and ephemeral
 //! loopback servers (`127.0.0.1:0`).
+// Some imports and values are used only by the Linux-only tests in this file.
+#![cfg_attr(not(target_os = "linux"), allow(unused_imports, unused_variables))]
 
 use std::collections::HashMap;
 use std::fs;

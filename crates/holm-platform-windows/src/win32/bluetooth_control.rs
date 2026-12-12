@@ -27,7 +27,7 @@ const KSPROPERTY_ONESHOT_DISCONNECT: u32 = 1;
 const KSPROPERTY_TYPE_GET: u32 = 1;
 
 #[repr(C)]
-struct KSPROPERTY {
+pub struct KSPROPERTY {
     set: GUID,
     id: u32,
     flags: u32,

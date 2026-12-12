@@ -24,7 +24,7 @@ impl WindowsCapsLockPlatform {
 
 impl CapsLockPlatform for WindowsCapsLockPlatform {
     fn subscribe_changed(&self, cb: Arc<dyn Fn(bool) + Send + Sync>) -> Subscription {
-        self.hub.subscribe(cb)
+        self.hub.subscribe(Arc::new(move |on: &bool| cb(*on)))
     }
 
     fn start(&self) {

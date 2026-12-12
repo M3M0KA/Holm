@@ -3,6 +3,8 @@
 //! Executes full multi-step user workflows via public crate entrypoints, real `holm-app`
 //! subprocesses (`IsolatedHolmEnv` + `ChildProcessGuard`), `XvfbDisplay` (on Linux),
 //! `compare.py`, `measure-footprint.sh`, and ephemeral `127.0.0.1:0` loopback servers.
+// Some imports and values are used only by the Linux-only tests in this file.
+#![cfg_attr(not(target_os = "linux"), allow(unused_imports, unused_variables))]
 
 use std::fs;
 use std::io::Write as _;

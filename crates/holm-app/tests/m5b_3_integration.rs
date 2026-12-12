@@ -1107,7 +1107,7 @@ fn real_loopback_delivery_retry_reaction_two_attempts_wave_cooldown_and_remove_f
                     let mut buf = [0u8; 4096];
                     let _ = sock.read(&mut buf).await;
                     hits.fetch_add(1, Ordering::SeqCst);
-                    let prev_fail = fail_rem.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |v| {
+                    let prev_fail = fail_rem.try_update(Ordering::SeqCst, Ordering::SeqCst, |v| {
                         Some(v.saturating_sub(1))
                     });
                     let status = if prev_fail.unwrap_or(0) > 0 {

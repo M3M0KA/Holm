@@ -3,6 +3,8 @@
 //!
 //! Structured with per-feature submodules (`f16`..`f20`) so `E2E-M4b` can cleanly
 //! append `mod f21` and `mod f22` at the bottom once `M5` lands.
+// Some imports and values are used only by the Linux-only tests in this file.
+#![cfg_attr(not(target_os = "linux"), allow(unused_imports, unused_variables))]
 
 // ============================================================================
 // Feature #16 — `holm-platform` Traits & `UnixIdentityPlatform` (Tier 1)

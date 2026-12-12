@@ -39,7 +39,7 @@ use crate::logic::drives::{
 };
 use crate::logic::handy::{OVERLAY_CLASS, OVERLAY_TITLE};
 use crate::logic::input::{CapsKey, is_key_down, is_key_up, map_media_vk};
-use crate::win32::native::{from_wide_nul, process_name_of, to_wide};
+use crate::win32::native::{process_name_of, to_wide};
 
 const WM_RUN_CMD: u32 = WM_USER + 1;
 const HOTKEY_ID: i32 = 0x484F; // "HO"

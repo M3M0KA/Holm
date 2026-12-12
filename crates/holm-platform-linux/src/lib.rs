@@ -1,4 +1,5 @@
 //! Pure-Rust + `libloading` Linux platform backend implementing `holm_platform::PlatformServices`.
+#![cfg(target_os = "linux")]
 
 use std::future::Future;
 use std::path::Path;

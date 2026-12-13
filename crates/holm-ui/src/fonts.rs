@@ -424,7 +424,15 @@ impl GlyphAtlas {
             return Some(empty);
         }
 
-        let (ax, ay) = self.allocate_rect(gw, gh)?;
+        let (ax, ay) = match self.allocate_rect(gw, gh) {
+            Some(at) => at,
+            None => {
+                // Full at the largest size (many sizes, scales and languages over a long run):
+                // start over rather than stop drawing new text. Glyphs still needed come back.
+                self.clear();
+                self.allocate_rect(gw, gh)?
+            }
+        };
         for row in 0..gh {
             let src_start = (row * gw) as usize;
             let src_end = src_start + gw as usize;
@@ -467,6 +475,16 @@ impl GlyphAtlas {
         Some((x, y))
     }
 
+    /// Drops every glyph, keeping the current size (the renderer uploads it again).
+    fn clear(&mut self) {
+        self.pixels.fill(0);
+        self.entries.clear();
+        self.cursor_x = 1;
+        self.cursor_y = 1;
+        self.row_height = 0;
+        self.version += 1;
+    }
+
     fn grow_to(&mut self, new_w: u32, new_h: u32) -> Option<()> {
         const MAX_ATLAS_DIM: u32 = 4096;
         if new_w > MAX_ATLAS_DIM || new_h > MAX_ATLAS_DIM {
@@ -484,5 +502,24 @@ impl GlyphAtlas {
         self.pixels = new_pixels;
         self.version += 1;
         Some(())
+    }
+}
+
+#[cfg(test)]
+mod atlas_tests {
+    use super::GlyphAtlas;
+
+    #[test]
+    fn a_full_atlas_starts_over_instead_of_refusing_glyphs() {
+        let mut atlas = GlyphAtlas::new(64, 64);
+        let mut placed = 0;
+        while atlas.allocate_rect(1000, 1000).is_some() {
+            placed += 1;
+            assert!(placed < 100, "the atlas never fills");
+        }
+        let version = atlas.version;
+        atlas.clear();
+        assert!(atlas.version > version);
+        assert_eq!(atlas.allocate_rect(1000, 1000), Some((1, 1)));
     }
 }

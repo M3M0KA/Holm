@@ -569,6 +569,7 @@ impl UiEngine {
         surf.scene
             .layout(surf.width as f32, surf.height as f32, &mut self.text_engine);
         let list = surf.scene.paint(&mut self.text_engine);
+        self.text_engine.ensure_glyphs(&list);
         surf.renderer
             .render(&list, &self.text_engine.atlas, &self.textures)?;
         surf.last_display_list = list;
@@ -584,6 +585,7 @@ impl UiEngine {
     ) -> Result<Vec<u8>, RenderError> {
         scene.layout(width as f32, height as f32, &mut self.text_engine);
         let list = scene.paint(&mut self.text_engine);
+        self.text_engine.ensure_glyphs(&list);
         CpuRenderer::render_offscreen_png(
             &list,
             &self.text_engine.atlas,

@@ -152,6 +152,20 @@ impl Default for TextEngine {
 }
 
 impl TextEngine {
+    /// Puts back every glyph of `list` that is not in the atlas (it starts over when full,
+    /// while laid-out text keeps its glyph keys). A hash lookup per glyph when nothing is missing.
+    pub fn ensure_glyphs(&mut self, list: &crate::display_list::DisplayList) {
+        for cmd in &list.commands {
+            if let crate::display_list::DisplayCommand::DrawGlyphRun { glyphs, .. } = cmd {
+                for g in glyphs {
+                    if self.atlas.get(&g.glyph_key).is_none() {
+                        let _ = self.atlas.get_or_rasterize(&self.registry, g.glyph_key);
+                    }
+                }
+            }
+        }
+    }
+
     pub fn new(load_system_fonts: bool) -> Self {
         Self {
             registry: FontRegistry::new(load_system_fonts),

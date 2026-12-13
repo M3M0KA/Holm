@@ -96,6 +96,8 @@ pub struct NotchWindow {
 
     pub monitors: Vec<ScreenMonitorInfo>,
     pub hovered: bool,
+    /// The pointer left the island while still in the window; its later window leave is not news.
+    left_island_by_move: bool,
     pub dragging_files: bool,
     pub popups_muted: bool,
     pub expanded_request: bool,
@@ -295,6 +297,7 @@ impl NotchWindow {
             held_achievements: Vec::new(),
             monitors,
             hovered: false,
+            left_island_by_move: false,
             dragging_files: false,
             popups_muted: false,
             expanded_request: false,
@@ -1666,6 +1669,21 @@ impl NotchWindow {
         }
     }
 
+    /// The pointer (window coordinates) is on the island or an open menu of it. Unknown
+    /// geometry (before the first layout) counts as on it.
+    fn on_island(&self, engine: &UiEngine, x: f64, y: f64) -> bool {
+        let (x, y) = (x as f32, y as f32);
+        let Some(island) = engine
+            .scene(SurfaceRole::OverlayNotch)
+            .and_then(|scene| scene.nodes.get(self.shape.nodes.island))
+            .map(|n| n.window_rect)
+            .filter(|r| !r.is_empty())
+        else {
+            return true;
+        };
+        island.contains(x, y) || self.context_menu.popup_rects().iter().any(|r| r.contains(x, y))
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn handle_event_inner(
         &mut self,
@@ -1678,6 +1696,43 @@ impl NotchWindow {
         dev_top: i32,
         now_s: f64,
     ) {
+        // As C# (`_island.IsPointerOver`): hover follows the island, not the window's padded
+        // mouse region around it. Entering the padding only moves; crossing the island's edge
+        // is the enter or the leave. A pressed button (slider drag) never leaves here.
+        match event {
+            HostEvent::PointerEnter { role, x, y }
+                if *role == SurfaceRole::OverlayNotch && !self.on_island(engine, *x, *y) =>
+            {
+                self.last_pointer = [*x as f32, *y as f32];
+                return;
+            }
+            HostEvent::PointerMove { role, x, y } if *role == SurfaceRole::OverlayNotch => {
+                let on = self.on_island(engine, *x, *y);
+                let crossed = if on && !self.hovered {
+                    Some(HostEvent::PointerEnter { role: *role, x: *x, y: *y })
+                } else if !on && self.hovered && !self.pointer_pressed && !self.drag_candidate {
+                    self.left_island_by_move = true;
+                    Some(HostEvent::PointerLeave(*role))
+                } else {
+                    None
+                };
+                if let Some(crossed) = crossed {
+                    self.handle_event_inner(&crossed, engine, state, platform, sharing, session, dev_top, now_s);
+                }
+            }
+            // The window's own leave after the pointer already left the island: told once.
+            HostEvent::PointerLeave(role)
+                if *role == SurfaceRole::OverlayNotch && std::mem::take(&mut self.left_island_by_move) =>
+            {
+                if !self.hovered {
+                    return;
+                }
+            }
+            HostEvent::PointerEnter { role, .. } if *role == SurfaceRole::OverlayNotch => {
+                self.left_island_by_move = false;
+            }
+            _ => {}
+        }
         match event {
             HostEvent::PointerEnter { role, x, y } if *role == SurfaceRole::OverlayNotch => {
                 if !self.selftest_mode && state.settings.hide_notch && !self.hot_key.shown_by_shortcut {

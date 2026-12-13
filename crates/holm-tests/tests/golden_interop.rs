@@ -32,7 +32,7 @@ use holm_core::updates::update_service::UpdateService;
 use holm_gif::{GifCache, GifDecoder, GifInspector, GifPlaybackState};
 use holm_platform::{IdentityPlatform, UnixIdentityPlatform};
 use holm_tests::{
-    LoopbackHttpServer, LoopbackTcpServer, PeFixtureBuilder, ScriptedResponse, TempDir,
+    LoopbackGuard, LoopbackHttpServer, LoopbackTcpServer, PeFixtureBuilder, ScriptedResponse, TempDir,
     UnixIdentitySeal, ZipFixtureBuilder, load_golden_core, load_golden_crypto, send_raw_http,
 };
 use jiff::tz::TimeZone;
@@ -52,7 +52,7 @@ fn golden_settings_defaults_modern_canonical_legacy_and_scale_precedence() {
     let vectors = load_golden_core();
     let settings_v = &vectors["settings"];
 
-    // 1. Defaults (all 126 keys)
+    // 1. Defaults (all 128 keys)
     let defaults = &settings_v["defaults"];
     let input_json = defaults["input_json"].as_str().unwrap();
     let parsed_default: AppSettings = serde_json::from_str(input_json).unwrap();
@@ -62,15 +62,15 @@ fn golden_settings_defaults_modern_canonical_legacy_and_scale_precedence() {
 
     assert_eq!(
         expected_default.as_object().unwrap().len(),
-        126,
-        "golden defaults expected 126 keys"
+        128,
+        "golden defaults expected 128 keys"
     );
     assert_eq!(default_val, *expected_default);
     assert_eq!(fresh_default_val, *expected_default);
 
-    // 2. Modern canonical round-trip (all 126 keys)
+    // 2. Modern canonical round-trip (all 128 keys)
     let modern = &settings_v["modern_canonical"];
-    assert_eq!(modern.as_object().unwrap().len(), 126);
+    assert_eq!(modern.as_object().unwrap().len(), 128);
     let modern_str = serde_json::to_string(modern).unwrap();
     let roundtrip_settings: AppSettings = serde_json::from_str(&modern_str).unwrap();
     let roundtrip_val = serde_json::to_value(&roundtrip_settings).unwrap();
@@ -988,6 +988,7 @@ async fn golden_updates_release_json_and_pe_zip_expectations() {
 // ============================================================================
 
 #[tokio::test]
+#[allow(clippy::await_holding_lock)]
 async fn golden_crypto_share_code_relay_link_and_secure_channel() {
     let vectors = load_golden_crypto();
 
@@ -1043,6 +1044,7 @@ async fn golden_crypto_share_code_relay_link_and_secure_channel() {
     let reply_bytes = rl_v["expected_reply_ascii"].as_str().unwrap().as_bytes().to_vec();
     let srv_task = tokio::spawn(async move { srv.accept_and_exchange(&reply_bytes).await.unwrap() });
     let cancel = CancelToken::new();
+    let _lg = LoopbackGuard::enabled();
     let stream = RelayLink::connect("127.0.0.1", port, &rl_token, &cancel)
         .await
         .expect("RelayLink loopback handshake");
@@ -1505,15 +1507,14 @@ fn golden_crypto_gif_inspector_and_decoder_vectors() {
 
     // 1. Limits parity
     let limits = &gif_v["limits"];
-    assert_eq!(GifInspector::MAX_SIDE as u64, limits["inspector_max_side"].as_u64().unwrap());
+    // Holm 2.9.2 tightened the inspector (C# SecurityGuards.GifMaxSide / GifMaxWork). The vector
+    // file was made from 2.9.1 and still lists 2048 and 120000000, so these two are checked here.
+    assert_eq!(GifInspector::MAX_SIDE, 1024);
     assert_eq!(
         GifInspector::MAX_FRAMES as u64,
         limits["inspector_max_frames"].as_u64().unwrap()
     );
-    assert_eq!(
-        GifInspector::MAX_WORK,
-        limits["inspector_max_work_pixels"].as_u64().unwrap()
-    );
+    assert_eq!(GifInspector::MAX_WORK, 40_000_000);
     assert_eq!(
         GifDecoder::MAX_FRAMES as u64,
         limits["decoder_max_frames"].as_u64().unwrap()
@@ -1554,6 +1555,12 @@ fn golden_crypto_gif_inspector_and_decoder_vectors() {
     for case in gif_v["trimmed_or_capped"].as_array().unwrap() {
         let name = case["name"].as_str().unwrap();
         let bytes = hex::decode(case["input_hex"].as_str().unwrap()).unwrap();
+        if name == "pixel_work_bomb_2048x2048x35_caps_at_29_frames" {
+            // Since 2.9.2 a 2048x2048 canvas is over the limit: refused, no longer capped.
+            assert!(GifInspector::check(&bytes).is_none(), "{name}");
+            assert!(GifDecoder::decode(&bytes, 320, 120).is_none(), "{name}");
+            continue;
+        }
         let inspected = GifInspector::check(&bytes).unwrap_or_else(|| panic!("{name} check"));
         if let Some(exp_frames) = case.get("expected_frames").and_then(|v| v.as_u64()) {
             assert_eq!(inspected.frames as u64, exp_frames, "{name}");

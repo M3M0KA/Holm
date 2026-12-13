@@ -35,7 +35,7 @@ use holm_core::tools::achievements::AchievementBook;
 use holm_gif::{DecodeOptions, GifCache, GifDecoder, GifInspector, GifSearch, PixelFormat};
 use holm_platform::{IdentityPlatform, UnixIdentityPlatform};
 use holm_tests::{
-    LoopbackFirebaseServer, LoopbackInboxServer, LoopbackTcpServer, LoopbackUdpSocket,
+    LoopbackFirebaseServer, LoopbackGuard, LoopbackInboxServer, LoopbackTcpServer, LoopbackUdpSocket,
     ReadOnlyGuard, ScriptedResponse, TempDir, TestSharingSystem, UnixIdentitySeal,
     generate_p384_spki, load_golden_crypto, secp256k1_sample_spki, send_raw_http,
 };
@@ -114,7 +114,9 @@ fn t2_10_01_share_code_invalid_inputs_and_over_10k_dos_guard() {
 }
 
 #[tokio::test]
+#[allow(clippy::await_holding_lock)]
 async fn t2_10_02_relay_link_malformed_token_and_protocol_errors() {
+    let _lg = LoopbackGuard::enabled();
     let cancel = CancelToken::new();
     assert!(matches!(
         RelayLink::connect("127.0.0.1", 1, &[0u8; 31], &cancel).await,
@@ -1138,7 +1140,10 @@ async fn t2_12_03_friends_service_replay_protection_across_restarts_and_500_cap(
     for i in 0..520 {
         let w = FriendNotes::seal(&bob, &me.as_friend(), &base_note).unwrap();
         svc2.handle_note_for_test(&format!("cap-{i}"), 0, &w);
+        // One friend may not send this many pings in a row; the cap is what is tested here.
+        svc2.guard().clear_peer(&bob.public_key);
     }
+    svc2.flush_pending_save();
     let after = AppSettings::load_in(dir.path());
     assert!(after.friends_seen.len() > 500);
     assert!(after.friends_seen.len() <= FriendsService::SEEN_LIMIT);
@@ -1163,6 +1168,7 @@ async fn t2_12_03_friends_service_replay_protection_across_restarts_and_500_cap(
         let w = FriendNotes::seal(&bob, &me3.as_friend(), &base_note).unwrap();
         svc3.handle_note_for_test(&format!("overflow-{i}"), 0, &w);
     }
+    svc3.flush_pending_save();
     let capped = AppSettings::load_in(dir.path());
     assert_eq!(capped.friends_seen.len(), FriendsService::SEEN_LIMIT);
     assert!(!capped.friends_seen.iter().any(|x| x == "seed-0"));
@@ -2088,18 +2094,19 @@ async fn t2_13_07_phone_share_filename_traversal_and_partial_upload_cleanup() {
     // 2. Half-upload TCP drop deletes partial file and omits from received_files
     let mut s = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
     let head = format!(
-        "POST /{}/u HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Session: {session}\r\nX-Name: partial.bin\r\nContent-Length: 100000\r\n\r\n",
+        "POST /{}/u HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Session: {session}\r\nX-Name: partial.txt\r\nContent-Length: 100000\r\n\r\n",
         srv.token()
     );
     s.write_all(head.as_bytes()).await.unwrap();
     s.write_all(&vec![0xABu8; 5000]).await.unwrap();
     s.flush().await.unwrap();
-    let partial_path = inbox.join("partial.bin");
+    // A .txt follow-up: 2.9.2 refuses a dangerous or extensionless file behind a safe approved first name.
+    let partial_path = inbox.join("partial.txt");
     let create_deadline = tokio::time::Instant::now() + Duration::from_secs(1);
     while !partial_path.exists() && tokio::time::Instant::now() < create_deadline {
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
-    assert!(partial_path.exists(), "partial.bin should exist mid-upload");
+    assert!(partial_path.exists(), "partial.txt should exist mid-upload");
     drop(s);
 
     let cleanup_deadline = tokio::time::Instant::now() + Duration::from_secs(1);
@@ -2148,19 +2155,44 @@ async fn t2_13_08_phone_share_deleted_offered_file_410_and_max_sessions_32_cap()
     .await
     .unwrap();
 
-    for i in 0..PhoneShare::MAX_SESSIONS {
-        let sid = format!("session_cap_{i:04}");
-        let r = client
-            .post(format!("{}ask", srv_r.url()))
-            .header("X-Session", sid)
-            .header("X-Count", "1")
-            .header("X-Size", "1")
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(r.status(), 200, "session {i}");
+    // One address holds at most MAX_SESSIONS_PER_IP sessions (2.9.2), so the 32 come from four addresses.
+    let client_from = |last: u8| {
+        reqwest::Client::builder()
+            .no_proxy()
+            .local_address(IpAddr::V4(Ipv4Addr::new(127, 0, 0, last)))
+            .build()
+            .unwrap()
+    };
+    let mut made = 0;
+    for last in 1..=4u8 {
+        let from = client_from(last);
+        for _ in 0..PhoneShare::MAX_SESSIONS_PER_IP {
+            let ask = from
+                .post(format!("{}ask", srv_r.url()))
+                .header("X-Session", format!("session_cap_{made:04}"))
+                .header("X-Count", "1")
+                .header("X-Size", "1");
+            if made == PhoneShare::MAX_SESSIONS {
+                break;
+            }
+            assert_eq!(ask.send().await.unwrap().status(), 200, "session {made}");
+            made += 1;
+        }
+        if last == 1 {
+            // The 11th session from one address is refused.
+            let r11 = from
+                .post(format!("{}ask", srv_r.url()))
+                .header("X-Session", "session_cap_ip11")
+                .header("X-Count", "1")
+                .header("X-Size", "1")
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r11.status(), 403);
+        }
     }
-    let r33 = client
+    assert_eq!(made, PhoneShare::MAX_SESSIONS);
+    let r33 = client_from(5)
         .post(format!("{}ask", srv_r.url()))
         .header("X-Session", "session_cap_0099")
         .header("X-Count", "1")
@@ -2593,6 +2625,13 @@ fn t2_14_07_settings_sync_note_local_changes_ignores_local_churn() {
 
 #[test]
 fn t2_14_08_friends_sync_skips_garbage_and_prunes_old_removed() {
+    // Since 2.9.2 friends sync keeps only real P-256 friend keys.
+    let valid_key = holm_core::sharing::crypto::base64url_encode(
+        &holm_core::sharing::crypto::export_p256_spki_der(
+            &holm_core::sharing::crypto::generate_p256_keypair().unwrap(),
+        )
+        .unwrap(),
+    );
     let now_ms = 2_000_000_000_000i64;
     let mut state = SyncState {
         friends_removed: BTreeMap::from([
@@ -2618,7 +2657,7 @@ fn t2_14_08_friends_sync_skips_garbage_and_prunes_old_removed() {
             SyncedFriend {
                 name: "Valid".to_string(),
                 topic: "wnf-valid".to_string(),
-                key: "k-valid".to_string(),
+                key: valid_key.clone(),
                 added: now_ms - 500,
                 ..Default::default()
             },
@@ -2631,7 +2670,7 @@ fn t2_14_08_friends_sync_skips_garbage_and_prunes_old_removed() {
 
     let (friends, payload, _) = FriendsSync::merge(&[], &mut state, Some(&remote), now_ms);
     assert_eq!(friends.len(), 1);
-    assert_eq!(friends[0].key, "k-valid");
+    assert_eq!(friends[0].key, valid_key);
     assert!(!payload.removed.contains_key("expired-key"));
     assert!(!payload.removed.contains_key("remote-expired"));
     assert!(payload.removed.contains_key("fresh-key"));
@@ -2666,10 +2705,9 @@ fn t2_15_02_gif_inspector_1000_frame_and_120m_pixel_work_bomb_cap() {
     assert!(dec_1000.frames.len() <= 120);
 
     let bomb = hex::decode(capped[2]["input_hex"].as_str().unwrap()).unwrap();
-    let insp_bomb = GifInspector::check(&bomb).unwrap();
-    assert_eq!(insp_bomb.frames, 29);
-    let dec_bomb = GifDecoder::decode(&bomb, 320, 120).unwrap();
-    assert!(dec_bomb.bytes <= GifDecoder::MAX_BYTES);
+    // Since 2.9.2 a 2048x2048 canvas is over the limit: refused, no longer capped.
+    assert!(GifInspector::check(&bomb).is_none());
+    assert!(GifDecoder::decode(&bomb, 320, 120).is_none());
 }
 
 #[test]

@@ -403,6 +403,7 @@ fn t3_03_media_cover_math_album_design_and_notch_state_media() {
 
 #[test]
 fn t3_04_share_code_relay_link_secure_channel_and_file_transfer() {
+    let _lg = LoopbackGuard::enabled();
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -1262,8 +1263,10 @@ fn t3_10_phone_share_disk_space_safe_file_name_and_range() {
             .body(too_big)
             .send()
             .await;
+        // As C# 2.9.2 (IsAllowedFollowUpFile): a risky `.bin` may not follow an approved `.txt`, and
+        // that is checked before the space check, so this is 403. 507 is covered in phone_share's tests.
         if let Ok(resp) = big_res {
-            assert_eq!(resp.status().as_u16(), 507);
+            assert_eq!(resp.status().as_u16(), 403);
         }
         assert!(!recv_dir.join("huge.bin").exists());
         rx_srv.stop();

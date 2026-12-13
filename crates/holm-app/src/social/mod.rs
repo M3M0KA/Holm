@@ -19,10 +19,10 @@ use holm_core::account::{AccountCallbacks, AccountService};
 use holm_core::diag::Diag;
 use holm_core::settings::{AppSettings, Friend};
 use holm_core::sharing::{
-    CancelToken, ChatGroup, ChatMessageMeta, ChatReaction, ChatState, ChatStorageKeyFn,
-    ChatStore, ChatText, FriendActivity, FriendMessage, FriendsCallbacks, FriendsService,
-    GroupMember, GroupRules, IdentitySeal, NearbyService, StoredChatGroup, StoredGroupMember,
-    clean_gif_url, from_typed_gif_url, new_guid_n,
+    CancelToken, ChatGroup, ChatMessageMeta, ChatReaction, ChatSaveScheduler, ChatState,
+    ChatStorageKeyFn, ChatStore, ChatText, FriendActivity, FriendMessage, FriendsCallbacks,
+    FriendsService, GroupMember, GroupRules, IdentitySeal, NearbyService, StoredChatGroup,
+    StoredGroupMember, clean_gif_url, from_typed_gif_url, new_guid_n,
 };
 use holm_core::tools::achievements::AchievementBook;
 use holm_gif::{GifCache, GifSearch};
@@ -40,6 +40,9 @@ use self::chat_ui::{ChatUiState, remember_gif_in_settings};
 use self::hub_pages::HubPagesState;
 use self::system::{PlatformIdentitySeal, PlatformSharingSystem};
 use self::video_call::{VideoCallContext, VideoCallController};
+
+/// How long chat saves wait for more of them, so a burst of messages is one write.
+const CHAT_SAVE_DEBOUNCE: Duration = Duration::from_millis(750);
 
 /// Central runtime owner for `FriendsService`, `ChatStore`, `NearbyService`, `AccountService`,
 /// `AchievementBook`, `GifCache`, `GifSearch`, and UI command queues.
@@ -88,6 +91,19 @@ fn truncate_chars(input: &str, max_chars: usize) -> String {
     }
 }
 
+const ACCEPT_DETAIL: &str = "Accept to add each other to your lists";
+const ACCEPT_COLLISION: &str = "Another friend already uses this name — verify before accepting";
+
+/// As C# NotchWindow.Beam.cs (2.9.2): warn when another friend already goes by this name.
+fn request_detail(ctx: &SocialContext, name: &str, key: &str, plain: &str, collision: &str) -> String {
+    if ctx.friends.has_name_collision(Some(name), Some(key)) {
+        collision
+    } else {
+        plain
+    }
+    .to_string()
+}
+
 fn show_next_friend_request(ctx: &Arc<SocialContext>) {
     let incoming = ctx.friends.incoming();
     let Some(next) = incoming.first() else {
@@ -102,7 +118,7 @@ fn show_next_friend_request(ctx: &Arc<SocialContext>) {
     ctx.push_command(SocialCommand::ShowTask {
         tag: format!("friend-req:{}:{}", next.card.key, next.request_id),
         title: format!("{} wants to be your friend", next.card.name),
-        detail: "Accept to add each other to your lists".to_string(),
+        detail: request_detail(ctx, &next.card.name, &next.card.key, ACCEPT_DETAIL, ACCEPT_COLLISION),
         extra_label: Some("Accept".to_string()),
         primary_label: Some("Accept".to_string()),
         secondary_label: Some("Decline".to_string()),
@@ -232,10 +248,32 @@ impl SocialContext {
                 .chat_storage_key()
                 .map(|k| k.as_slice().to_vec())
         });
-        let chats = Arc::new(Mutex::new(ChatStore::open_with_key(
+        // A burst of chat saves is one write, 750 ms after the first of them (`NotchWindow.Hub.InitHub`).
+        let chats_slot: Arc<OnceLock<Weak<Mutex<ChatStore>>>> = Arc::new(OnceLock::new());
+        let chats_for_flush = Arc::clone(&chats_slot);
+        let schedule_flush: ChatSaveScheduler = Arc::new(move || {
+            let slot = Arc::clone(&chats_for_flush);
+            std::thread::spawn(move || {
+                let mut wait = CHAT_SAVE_DEBOUNCE;
+                loop {
+                    std::thread::sleep(wait);
+                    let Some(chats) = slot.get().and_then(Weak::upgrade) else {
+                        return;
+                    };
+                    let left = chats.lock().unwrap_or_else(|e| e.into_inner()).flush_due();
+                    match left {
+                        Some(left) => wait = left,
+                        None => return,
+                    }
+                }
+            });
+        });
+        let chats = Arc::new(Mutex::new(ChatStore::open_debounced(
             chats_path.as_deref(),
             Some(storage_key_fn),
+            Some((CHAT_SAVE_DEBOUNCE, schedule_flush)),
         )));
+        let _ = chats_slot.set(Arc::downgrade(&chats));
         {
             let q = Arc::clone(&ui_commands);
             let d = Arc::clone(&dispatcher);
@@ -462,6 +500,18 @@ impl SocialContext {
 
         {
             let weak = Arc::clone(weak_self);
+            cbs.is_group_member = Some(Arc::new(move |group_id, key| {
+                weak.get().and_then(Weak::upgrade).is_some_and(|ctx| {
+                    let chats = ctx.chats.lock().unwrap_or_else(|e| e.into_inner());
+                    chats
+                        .get_group(group_id)
+                        .map(stored_group_to_core)
+                        .is_some_and(|group| group.has(key))
+                })
+            }));
+        }
+        {
+            let weak = Arc::clone(weak_self);
             let q = Arc::clone(ui_commands);
             let d = Arc::clone(dispatcher);
             cbs.on_added_us = Some(Arc::new(move |friend| {
@@ -474,15 +524,23 @@ impl SocialContext {
                             .active_add_back_offers
                             .lock()
                             .unwrap_or_else(|e| e.into_inner());
-                        if !offers.iter().any(|f| f.key == friend.key) {
-                            offers.push(friend.clone());
+                        offers.retain(|f| f.key != friend.key);
+                        if offers.len() >= hub_pages::MAX_ADD_BACK {
+                            offers.remove(0);
                         }
+                        offers.push(friend.clone());
                     }
                     hub_pages::record_add_back_offer(&ctx, friend.clone());
                     ctx.push_command(SocialCommand::ShowTask {
                         tag: format!("add-back:{}", friend.key),
                         title: format!("{} added you as a friend", friend.name),
-                        detail: "Add them back to send each other files".to_string(),
+                        detail: request_detail(
+                            &ctx,
+                            &friend.name,
+                            &friend.key,
+                            "Add them back to send each other files",
+                            "Another friend already uses this name — verify before adding",
+                        ),
                         extra_label: Some("Add back".to_string()),
                         primary_label: Some("Add back".to_string()),
                         secondary_label: Some("Not now".to_string()),
@@ -522,7 +580,7 @@ impl SocialContext {
                     ctx.push_command(SocialCommand::ShowTask {
                         tag: format!("friend-req:{}:{}", friend.key, req_id),
                         title: format!("{} wants to be your friend", friend.name),
-                        detail: "Accept to add each other to your lists".to_string(),
+                        detail: request_detail(&ctx, &friend.name, &friend.key, ACCEPT_DETAIL, ACCEPT_COLLISION),
                         extra_label: Some("Accept".to_string()),
                         primary_label: Some("Accept".to_string()),
                         secondary_label: Some("Decline".to_string()),
@@ -1016,24 +1074,29 @@ impl SocialContext {
                         return;
                     };
                     let now = Timestamp::now().as_second();
-                    let (had_existing, merged_opt) = {
-                        let mut chats = ctx.chats.lock().unwrap_or_else(|e| e.into_inner());
-                        let existing = chats.get_group(&incoming.id).map(stored_group_to_core);
-                        let had = existing.is_some();
-                        let merged = GroupRules::merge(
-                            existing.as_ref(),
-                            &incoming,
-                            &sender_key,
-                            &my_key,
-                            sender_is_friend,
+                    let (existing, has_left) = {
+                        let chats = ctx.chats.lock().unwrap_or_else(|e| e.into_inner());
+                        (
+                            chats.get_group(&incoming.id).map(stored_group_to_core),
                             chats.has_left(&incoming.id),
-                            now,
-                        );
-                        if let Some(ref m) = merged {
-                            chats.save_group(core_group_to_stored(m));
-                        }
-                        (had, merged)
+                        )
                     };
+                    let had_existing = existing.is_some();
+                    // Members we know are taken from our own friend cards, not from what the list claims.
+                    let merged_opt = GroupRules::merge_with_known_friends(
+                        existing.as_ref(),
+                        &incoming,
+                        &sender_key,
+                        &my_key,
+                        sender_is_friend,
+                        has_left,
+                        now,
+                        Some(&|key: &str| ctx.friends.find(key)),
+                    )
+                    .filter(|m| {
+                        let mut chats = ctx.chats.lock().unwrap_or_else(|e| e.into_inner());
+                        chats.try_save_group(core_group_to_stored(m))
+                    });
                     if let Some(merged) = merged_opt {
                         ctx.push_command(SocialCommand::RefreshHubBadges);
                         ctx.push_command(SocialCommand::RefreshHubView);
@@ -1519,7 +1582,9 @@ impl SocialContext {
         };
         {
             let mut chats = self.chats.lock().unwrap_or_else(|e| e.into_inner());
-            chats.save_group(core_group_to_stored(&group));
+            if !chats.try_save_group(core_group_to_stored(&group)) {
+                return None;
+            }
         }
         if let Some(ctx) = self.self_weak.get().and_then(Weak::upgrade) {
             let group_send = group.clone();
@@ -2083,6 +2148,7 @@ impl SocialContext {
         self.started.store(false, Ordering::Release);
         self.video_call.stop_all();
         self.friends.stop();
+        self.chats.lock().unwrap_or_else(|e| e.into_inner()).flush();
         self.nearby.stop();
         if let Some(ref acc) = self.account {
             acc.dispose();
@@ -3025,6 +3091,43 @@ mod tests {
     }
 
     #[test]
+    fn friend_request_detail_warns_when_another_friend_has_the_name() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let _guard = rt.enter();
+        let dir = TempDir::new().unwrap();
+        let key = || {
+            use holm_core::sharing::crypto::{
+                base64url_encode, export_p256_spki_der, generate_p256_keypair,
+            };
+            base64url_encode(&export_p256_spki_der(&generate_p256_keypair().unwrap()).unwrap())
+        };
+        let bob = Friend {
+            key: key(),
+            name: "Bob".to_string(),
+            topic: "t-bob".to_string(),
+            ..Default::default()
+        };
+        let social = make_social_in(dir.path(), false, vec![bob.clone()], false);
+        let stored = social.friends.friends()[0].key.clone();
+        let stranger = key();
+        assert_eq!(
+            request_detail(&social, "bob", &stranger, ACCEPT_DETAIL, ACCEPT_COLLISION),
+            ACCEPT_COLLISION
+        );
+        assert_eq!(
+            request_detail(&social, "Bob", &stored, ACCEPT_DETAIL, ACCEPT_COLLISION),
+            ACCEPT_DETAIL
+        );
+        assert_eq!(
+            request_detail(&social, "Carol", &stranger, ACCEPT_DETAIL, ACCEPT_COLLISION),
+            ACCEPT_DETAIL
+        );
+    }
+
+    #[test]
     fn chat_encryption_at_rest_and_identity_changed_refresh() {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -3054,6 +3157,7 @@ mod tests {
             ));
         }
 
+        s1.chats.lock().unwrap().flush(); // chat saves wait 750 ms for more of them
         let raw = std::fs::read(dir.path().join("chats.json")).unwrap();
         assert!(
             raw.starts_with(b"HMC1\n"),

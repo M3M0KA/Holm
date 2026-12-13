@@ -1076,10 +1076,7 @@ impl TotpStore {
             }
             let mut next = guard.entries.clone();
             next.remove(id);
-            if !self.commit(&mut guard, next) {
-                return false;
-            }
-            true
+            self.commit(&mut guard, next)
         };
         if deleted {
             self.notify_changed();

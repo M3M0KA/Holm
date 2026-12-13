@@ -244,24 +244,7 @@ fn lexical_abs(p: &Path) -> PathBuf {
 }
 
 fn is_link(path: &Path) -> bool {
-    match fs::symlink_metadata(path) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() {
-                return true;
-            }
-            #[cfg(windows)]
-            {
-                use std::os::windows::fs::MetadataExt;
-                const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
-                if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
-                    return true;
-                }
-            }
-            false
-        }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => false,
-        Err(_) => true,
-    }
+    crate::security::SecurityGuards::is_link(path)
 }
 
 #[cfg(test)]

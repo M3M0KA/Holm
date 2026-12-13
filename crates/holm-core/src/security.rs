@@ -351,18 +351,14 @@ impl SecurityGuards {
                     return loopback_allowed;
                 }
                 let lower = host.to_ascii_lowercase();
-                if !lower.contains('.')
+                !(!lower.contains('.')
                     || lower.ends_with(".local")
                     || lower.ends_with(".localhost")
                     || lower.ends_with(".lan")
                     || lower.ends_with(".internal")
                     || lower.ends_with(".home")
                     || lower.ends_with(".test")
-                    || lower.ends_with(".invalid")
-                {
-                    return false;
-                }
-                true
+                    || lower.ends_with(".invalid"))
             }
             None => false,
         }
@@ -403,23 +399,26 @@ impl SecurityGuards {
         Self::is_blocked_fork_server(server)
     }
 
+    /// True when `meta` describes a symbolic link or Windows reparse point.
+    pub fn is_reparse_or_symlink(meta: &fs::Metadata) -> bool {
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+            meta.file_type().is_symlink()
+                || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+        }
+        #[cfg(not(windows))]
+        {
+            meta.file_type().is_symlink()
+        }
+    }
+
     /// True when `path` is a symbolic link or reparse point (including a dangling link).
     /// A path that does not exist is not a link; an unreadable path is treated as untrusted (`true`).
     pub fn is_link(path: &Path) -> bool {
         match fs::symlink_metadata(path) {
-            Ok(meta) => {
-                if meta.file_type().is_symlink() {
-                    return true;
-                }
-                #[cfg(windows)]
-                {
-                    use std::os::windows::fs::MetadataExt;
-                    if (meta.file_attributes() & 0x400) != 0 {
-                        return true;
-                    }
-                }
-                false
-            }
+            Ok(meta) => Self::is_reparse_or_symlink(&meta),
             Err(e) if e.kind() == io::ErrorKind::NotFound => false,
             Err(_) => true,
         }

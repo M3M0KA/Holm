@@ -38,12 +38,13 @@ use windows_sys::Win32::UI::HiDpi::{
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
-    GetKeyState, ReleaseCapture, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE,
+    GetCapture, GetKeyState, ReleaseCapture, SetCapture, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE,
     VK_F11, VK_HOME, VK_LEFT, VK_MENU, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
     VK_LWIN, VK_RWIN,
 };
 use windows_sys::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
+    GetCursorPos, WindowFromPoint,
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
     GWL_EXSTYLE, GWL_STYLE, GWLP_USERDATA, GetWindowLongPtrW, GetWindowLongW, GetWindowPlacement,
     HTCAPTION, HTCLIENT, HWND_MESSAGE, HWND_TOP, HWND_TOPMOST, IDC_ARROW, IDC_CROSS, IDC_HAND,
@@ -547,7 +548,9 @@ unsafe extern "system" fn wnd_proc(
             let mut pending = ud.pending.lock().unwrap_or_else(|e| e.into_inner());
             // Windows has no enter message: the first move is the enter, and it arms the leave.
             // Without this pair the notch never opens on hover (X11 and Wayland send both).
-            if !ud.pointer_inside {
+            // Not while a drag holds the capture: outside the window the leave would fire at once.
+            // SAFETY: plain capture query on this thread.
+            if !ud.pointer_inside && unsafe { GetCapture() } != hwnd {
                 let mut track = TRACKMOUSEEVENT {
                     cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
                     dwFlags: TME_LEAVE,
@@ -571,6 +574,11 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_MOUSELEAVE => {
             ud.pointer_inside = false;
+            // During a drag the button-up reports the leave, if the pointer is still outside then.
+            // SAFETY: plain capture query on this thread.
+            if unsafe { GetCapture() } == hwnd {
+                return 0;
+            }
             ud.pending
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -585,6 +593,12 @@ unsafe extern "system" fn wnd_proc(
                 WM_RBUTTONDOWN => PointerButton::Right,
                 _ => PointerButton::Middle,
             };
+            if msg == WM_LBUTTONDOWN {
+                // A drag (slider, scroll bar) keeps getting moves outside the window's region,
+                // and no leave arrives until the button is up: the notch stays open meanwhile.
+                // SAFETY: `hwnd` is this thread's own window.
+                unsafe { SetCapture(hwnd) };
+            }
             ud.pending
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -605,6 +619,18 @@ unsafe extern "system" fn wnd_proc(
                 WM_RBUTTONUP => PointerButton::Right,
                 _ => PointerButton::Middle,
             };
+            // SAFETY: plain capture queries on this thread.
+            if msg == WM_LBUTTONUP && unsafe { GetCapture() } == hwnd {
+                unsafe { ReleaseCapture() };
+                // Capture swallowed the leave tracking: the next move arms it again, or, with
+                // the pointer already outside, tells the app now (after the button-up below).
+                ud.pointer_inside = false;
+            }
+            let released_outside = msg == WM_LBUTTONUP && !ud.pointer_inside && {
+                let mut pt = POINT { x: 0, y: 0 };
+                // SAFETY: `pt` is a valid out pointer.
+                unsafe { GetCursorPos(&mut pt) == 0 || WindowFromPoint(pt) != hwnd }
+            };
             ud.pending
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -614,6 +640,12 @@ unsafe extern "system" fn wnd_proc(
                     y,
                     button,
                 });
+            if released_outside {
+                ud.pending
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push_back(HostEvent::PointerLeave(ud.role));
+            }
             0
         }
         WM_MOUSEWHEEL => {

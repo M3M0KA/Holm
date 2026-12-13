@@ -143,6 +143,22 @@ pub struct TextEngine {
     pub registry: FontRegistry,
     pub atlas: GlyphAtlas,
     layout_cx: LayoutContext<Color32>,
+    /// Sizes already measured: views measure the same labels on every frame.
+    measured: rustc_hash::FxHashMap<MeasureKey, (f32, f32)>,
+}
+
+/// Everything that changes a measured size (colour and alignment do not).
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct MeasureKey {
+    text: String,
+    family: String,
+    size: u32,
+    weight: u16,
+    italic: bool,
+    line_height: Option<u32>,
+    max_lines: Option<usize>,
+    letter_spacing: u32,
+    max_width: Option<u32>,
 }
 
 impl Default for TextEngine {
@@ -171,6 +187,7 @@ impl TextEngine {
             registry: FontRegistry::new(load_system_fonts),
             atlas: GlyphAtlas::default(),
             layout_cx: LayoutContext::new(),
+            measured: rustc_hash::FxHashMap::default(),
         }
     }
 
@@ -236,6 +253,20 @@ impl TextEngine {
         // Measure what `layout_text` draws: the translated text.
         let text = &*crate::l10n::t(text);
         let max_advance = max_width.filter(|w| w.is_finite() && *w >= 0.0);
+        let key = MeasureKey {
+            text: text.to_owned(),
+            family: style.font_family.clone(),
+            size: style.font_size.to_bits(),
+            weight: style.weight,
+            italic: style.italic,
+            line_height: style.line_height.map(f32::to_bits),
+            max_lines: style.max_lines,
+            letter_spacing: style.letter_spacing.to_bits(),
+            max_width: max_advance.map(f32::to_bits),
+        };
+        if let Some(size) = self.measured.get(&key) {
+            return *size;
+        }
         let layout = self.build_parley_layout(text, style, max_advance);
         let height = if let Some(max_lines) = style.max_lines {
             layout
@@ -247,6 +278,11 @@ impl TextEngine {
         } else {
             layout.height()
         };
+        // shortcut: dropped whole when full; an LRU only if typing long notes shows up in profiles.
+        if self.measured.len() >= 4096 {
+            self.measured.clear();
+        }
+        self.measured.insert(key, (layout.width(), height));
         (layout.width(), height)
     }
 
@@ -380,5 +416,31 @@ impl TextEngine {
             }
         }
         batches
+    }
+}
+
+#[cfg(test)]
+mod measure_cache_tests {
+    use super::{TextEngine, TextStyle};
+
+    #[test]
+    fn a_cached_size_equals_a_fresh_one_and_style_changes_miss() {
+        let mut engine = TextEngine::new(false);
+        let style = TextStyle {
+            font_size: 13.0,
+            ..TextStyle::default()
+        };
+        let first = engine.measure_text("Timer 05:00", &style, None);
+        assert_eq!(engine.measure_text("Timer 05:00", &style, None), first);
+        assert_eq!(engine.measured.len(), 1);
+        let bigger = TextStyle {
+            font_size: 26.0,
+            ..style.clone()
+        };
+        let second = engine.measure_text("Timer 05:00", &bigger, None);
+        assert!(second.0 > first.0);
+        assert_eq!(engine.measured.len(), 2);
+        let _ = engine.measure_text("Timer 05:00", &style, Some(20.0));
+        assert_eq!(engine.measured.len(), 3);
     }
 }

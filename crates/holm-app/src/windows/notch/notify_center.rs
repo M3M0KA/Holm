@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use holm_core::notify::{
-    BadgeCounter, ChatMessage, Download, DownloadEvent, DownloadWatcher, Messengers,
+    BadgeCounter, ChatMessage, Download, DownloadEvent, DownloadWatcher, FolderWait, Messengers,
     NotificationBadges,
 };
 use holm_core::settings::{AppSettings, ReadToast};
@@ -976,8 +976,11 @@ impl NotifyCenterController {
             .push(action);
     }
 
-    pub fn start_download_watcher(&mut self, folder: PathBuf) {
+    pub fn start_download_watcher(&mut self, folder: PathBuf, folder_wait: Option<FolderWait>) {
         let watcher = DownloadWatcher::new(folder);
+        if let Some(wait) = folder_wait {
+            watcher.set_folder_wait(wait);
+        }
         let queue = Arc::clone(&self.pending_dl_events);
         watcher.on_event(move |ev| {
             queue.lock().unwrap_or_else(|p| p.into_inner()).push(ev);
@@ -2207,8 +2210,16 @@ impl NotifyCenterController {
         motion.set_timer_enabled(notify_timers::TASK_AUTO_HIDE, false, now_s);
     }
 
+    /// One of the pop-outs `clear_popouts` clears is showing: it would leave by itself.
+    pub fn has_passing_popout(&self, now_s: f64) -> bool {
+        self.is_peek_active(now_s)
+            || self.is_message_active(now_s)
+            || self.is_volume_active(now_s)
+            || self.task.as_ref().is_some_and(|t| t.active && t.until_s.is_some())
+    }
+
     /// Clears transient pop-outs (peek, popup message, volume OSD, and idle auto-hide tasks)
-    /// when `HideNotch` collapses or opens via hotkey.
+    /// when `HideNotch` collapses or opens via hotkey, and on a click elsewhere.
     pub fn clear_popouts(&mut self, now_s: f64, motion: &mut MotionScheduler) {
         self.peek = None;
         self.popup_message = None;
@@ -2531,10 +2542,12 @@ impl NotifyCenterController {
             })
             .collect();
         self.active_call = Calls::current(&sensor_uses).cloned();
-        // `reports_listening` says whether the platform can report dictation, not that it is on.
-        // shortcut: Handy dictation is not started in the Rust build yet, so it never listens;
-        // wire `dictation.start` + `subscribe_listening_changed` when porting NotchWindow.Dictation.cs.
-        self.dictation_listening = false;
+        // A backend that reports listening says so itself (`NotchWindow::step_dictation`); for the
+        // others Handy recording from the microphone means it listens.
+        if !platform.dictation.reports_listening() {
+            self.dictation_listening = settings.dictation
+                && sensor_uses.iter().any(super::dictation::handy_records);
+        }
 
         let fg = platform
             .foreground
@@ -3701,6 +3714,17 @@ mod tests {
             &mut motion,
         );
         assert!(!ctrl.is_volume_active(3.0));
+
+        // A click elsewhere clears what leaves by itself; a task that waits for an answer stays.
+        assert!(!ctrl.has_passing_popout(3.0));
+        ctrl.show_task("Send file?", "notes.txt");
+        assert!(!ctrl.has_passing_popout(3.0));
+        ctrl.show_volume(0.5, false, 3.0, &mut motion);
+        assert!(ctrl.has_passing_popout(3.5));
+        ctrl.clear_popouts(3.5, &mut motion);
+        assert!(!ctrl.has_passing_popout(3.5));
+        assert!(ctrl.is_task_active());
+        ctrl.hide_task();
 
         let dl = Download {
             temp_path: PathBuf::from("/tmp/f.crdownload"),

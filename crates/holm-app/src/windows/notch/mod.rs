@@ -6,6 +6,7 @@ pub mod ai_usage;
 pub mod ai_wings;
 pub mod calculator;
 pub mod context_menu;
+pub mod dictation;
 pub mod home;
 pub mod hot_key;
 pub mod language;
@@ -129,6 +130,7 @@ pub struct NotchWindow {
     pending_hotkey_events: Arc<Mutex<usize>>,
     _hotkey_sub: Subscription,
     pending_totp_offer: Option<Vec<TotpEntry>>,
+    dictation: dictation::DictationState,
     services_started: bool,
     pub selftest_mode: bool,
     pub screen_width_override: Option<f64>,
@@ -239,6 +241,7 @@ impl NotchWindow {
 
         let initial = resolve_notch_state(&state.inputs);
 
+        let dictation = dictation::DictationState::new(platform, &dispatcher);
         let pending_sleep_events = Arc::new(Mutex::new(Vec::new()));
         let sleep_sub = {
             let q = Arc::clone(&pending_sleep_events);
@@ -327,6 +330,7 @@ impl NotchWindow {
             pending_hotkey_events,
             _hotkey_sub: hotkey_sub,
             pending_totp_offer: None,
+            dictation,
             services_started: false,
             selftest_mode,
             screen_width_override: None,
@@ -417,12 +421,14 @@ impl NotchWindow {
             return;
         }
         self.services_started = true;
+        self.request_dictation(false, true);
         if let Some(handle) = rt {
             self.media_eq.start(handle);
         }
         let dl_dir = platform.shell.downloads_folder();
         if dl_dir.is_dir() {
-            self.notify.start_download_watcher(dl_dir);
+            let folder_wait = platform.shell.folder_wait(&dl_dir);
+            self.notify.start_download_watcher(dl_dir, folder_wait);
         }
     }
 
@@ -1091,17 +1097,23 @@ impl NotchWindow {
         self.sync_periodic_timers(engine, resolved.state, now_s);
         self.update_call_pause(&state.settings);
         // Nothing is watched while nothing is open.
-        platform.click_away.watch(self.closes_on_click_away(state));
+        platform.click_away.watch(self.closes_on_click_away(state, now_s));
 
         self.last_resolved = resolved;
     }
 
     /// The notch is open and a click elsewhere should close it (a pinned clock stays).
-    fn closes_on_click_away(&self, state: &AppState) -> bool {
+    fn open_closes_on_click_away(&self, state: &AppState) -> bool {
         self.expanded_request
             && !self
                 .home
                 .pinned_clock_open(self.expanded_request || state.notch_state == NotchState::Expanded)
+    }
+
+    /// Something is open that a click elsewhere should close: the open notch, or a pop-out that
+    /// comes and goes on its own. One that waits for a decision stays until it is answered.
+    fn closes_on_click_away(&self, state: &AppState, now_s: f64) -> bool {
+        self.open_closes_on_click_away(state) || self.notify.has_passing_popout(now_s)
     }
 
     fn sync_periodic_timers(&self, engine: &mut UiEngine, state: NotchState, now_s: f64) {
@@ -1140,18 +1152,23 @@ impl NotchWindow {
                 .unwrap_or_else(|e| e.into_inner());
             std::mem::take(&mut *g)
         };
-        // A click anywhere that isn't Holm closes the open notch, as a menu closes
-        // (`NotchWindow.ClickAway.cs`).
-        // shortcut: only the open notch; peek, volume and task pop-outs still time out by themselves.
+        // A click anywhere that isn't Holm closes the open notch and the passing pop-outs, as a
+        // menu closes (`NotchWindow.ClickAway.cs`).
         if self
             .clicked_elsewhere
             .swap(false, std::sync::atomic::Ordering::AcqRel)
-            && self.closes_on_click_away(state)
+            && self.closes_on_click_away(state, now_s)
             && !self.context_menu.is_open
         {
             self.motion.disarm_expand_140ms(&mut engine.motion, now_s);
-            self.tools.end_typing(engine, state);
-            self.expanded_request = false;
+            self.notify.clear_popouts(now_s, &mut engine.motion);
+            if self.open_closes_on_click_away(state) {
+                self.tools.end_typing(engine, state);
+                self.expanded_request = false;
+            }
+            self.apply_state(engine, state, platform, sharing, session, dev_top, true, now_s);
+        }
+        if self.step_dictation(engine, state, platform, now_s) {
             self.apply_state(engine, state, platform, sharing, session, dev_top, true, now_s);
         }
         let now_utc_step = Timestamp::now();
@@ -1470,6 +1487,7 @@ impl NotchWindow {
                     .iter()
                     .map(|a| (a.camera, a.key.clone()))
                     .collect();
+                let prev_dictating = self.notify.dictation_listening;
                 self.notify.refresh_system_status(&state.settings, platform, bounds);
                 self.notify.drain_download_events(platform, now_s, &mut engine.motion);
                 let outage_changed = self.notify.drain_outage_events(now_s, &mut engine.motion);
@@ -1508,6 +1526,7 @@ impl NotchWindow {
                     || prev_fg != (self.notify.foreground_browser, self.notify.foreground_fullscreen)
                     || prev_call != next_call
                     || prev_sensors != next_sensors
+                    || prev_dictating != self.notify.dictation_listening
                 {
                     self.apply_state(engine, state, platform, sharing, session, dev_top, true, now_s);
                 } else {
@@ -3032,7 +3051,9 @@ impl NotchWindow {
                     self.trigger_ocr(path, platform, session, now_s, &mut engine.motion);
                 }
                 NotifyAction::TaskButton(idx) => {
-                    if self.notify.active_task_tag() == Some("totp-import") {
+                    if self.handy_task_button(idx, engine, platform, now_s) {
+                        // One of the Handy cards: answered.
+                    } else if self.notify.active_task_tag() == Some("totp-import") {
                         let offer = self.pending_totp_offer.take();
                         self.notify.hide_task_with_motion(now_s, &mut engine.motion);
                         if idx == 0
@@ -3348,6 +3369,9 @@ impl NotchWindow {
         state.inputs.expanded_width = AppSettings::clamp_expanded_width(state.settings.expanded_width);
         state.inputs.closed_notch_messages = state.settings.closed_notch_messages;
         self.popups_muted = state.settings.mute_pop_outs;
+        if self.services_started {
+            self.request_dictation(state.settings.dictation, false);
+        }
 
         if let Some((title, sub)) = self.hot_key.start(&state.settings, &*platform.hot_key) {
             self.notify

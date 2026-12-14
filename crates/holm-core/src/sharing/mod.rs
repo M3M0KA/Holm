@@ -17,6 +17,7 @@ pub mod group_chat;
 pub mod inbox;
 pub mod nearby;
 pub mod own_devices;
+pub mod peer_guard;
 pub mod phone_share;
 pub mod relay_link;
 pub mod screen_stream;
@@ -27,9 +28,9 @@ pub mod video_call;
 pub mod waves;
 
 pub use chat::{
-    ChatMessageMeta, ChatReaction, ChatState, ChatStorageKeyFn, ChatStore, ChatText,
-    FriendMessage, StoredChatGroup, StoredGroupMember, clamp_server_timestamp, clean_gif_url,
-    from_typed_gif_url, is_trusted_gif_host,
+    ChatMessageMeta, ChatReaction, ChatSaveScheduler, ChatState, ChatStorageKeyFn, ChatStore,
+    ChatText, FriendMessage, StoredChatGroup, StoredGroupMember, clamp_server_timestamp,
+    clean_gif_url, from_typed_gif_url, is_trusted_gif_host,
 };
 pub use chat_crypto::ChatCrypto;
 pub use crypto::{
@@ -40,7 +41,9 @@ pub use crypto::{
     new_guid_n,
 };
 pub use dev_rank::{DevRank, DevRanks};
-pub use file_transfer::{FileTransfer, ShareFile, ShareOffer, TransferError, TransferTimeouts};
+pub use file_transfer::{
+    FileTransfer, ShareFile, ShareOffer, TransferError, TransferTimeouts,
+};
 pub use friend_invite::FriendInvite;
 pub use friends::{
     FriendActivity, FriendExt, FriendIdentity, FriendNote, FriendNoteKind, FriendNotes,
@@ -55,6 +58,7 @@ pub use group_chat::{
 };
 pub use inbox::{FriendInbox, InboxEvent};
 pub use nearby::{NearbyError, NearbyPeer, NearbyService};
+pub use peer_guard::{PeerEventKind, PeerGuard, SharingGuards};
 pub use phone_share::{
     LanAddress, PhoneFile, PhoneRequest, PhoneShare, PhoneShareCallbacks, RouteKind, RouteResult,
 };

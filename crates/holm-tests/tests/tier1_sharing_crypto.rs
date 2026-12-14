@@ -38,7 +38,7 @@ use holm_core::sharing::{
 use holm_core::tools::achievements::{AchievementBook, AchievementData};
 use holm_gif::{GifCache, GifDecoder, GifInspector, GifPlaybackState, PixelFormat};
 use holm_tests::{
-    EnvVarGuard, LoopbackFirebaseServer, LoopbackHttpServer, LoopbackInboxServer,
+    EnvVarGuard, LoopbackFirebaseServer, LoopbackGuard, LoopbackHttpServer, LoopbackInboxServer,
     LoopbackTcpServer, ReadOnlyGuard, ScriptedResponse, TempDir, TestSharingSystem,
     UnixIdentitySeal, load_golden_crypto,
 };
@@ -181,7 +181,9 @@ fn t1_10_02_share_code_key_separation_and_determinism() {
 }
 
 #[tokio::test]
+#[allow(clippy::await_holding_lock)]
 async fn t1_10_03_relay_link_loopback_handshake_piping_and_unbuffered_leftover() {
+    let _lg = LoopbackGuard::enabled();
     let secret = ShareCode::new_secret();
     let token = ShareCode::relay_token(&secret).unwrap();
     let token_hex = hex::encode(token);
@@ -286,7 +288,9 @@ async fn t1_10_03_relay_link_loopback_handshake_piping_and_unbuffered_leftover()
 }
 
 #[tokio::test]
+#[allow(clippy::await_holding_lock)]
 async fn t1_10_04_relay_link_localhost_ipv4_first_and_connect_with_retry() {
+    let _lg = LoopbackGuard::enabled();
     let token = [0x42u8; 32];
     let cancel = CancelToken::new();
 
@@ -570,15 +574,16 @@ async fn t1_11_03_file_transfer_multifile_empty_file_progress_and_unique_path() 
 
     // Deferred M2 check: FileTransfer::unique_path
     fs::write(dst_dir.join("notes.txt"), b"existing").unwrap();
-    let u1 = FileTransfer::unique_path(&dst_dir, "notes.txt");
+    let u1 = FileTransfer::unique_path(&dst_dir, "notes.txt").unwrap();
     assert_eq!(u1.file_name().unwrap().to_str().unwrap(), "notes (1).txt");
     fs::write(&u1, b"existing-1").unwrap();
-    let u2 = FileTransfer::unique_path(&dst_dir, "notes.txt");
+    let u2 = FileTransfer::unique_path(&dst_dir, "notes.txt").unwrap();
     assert_eq!(u2.file_name().unwrap().to_str().unwrap(), "notes (2).txt");
 
     fs::write(dst_dir.join("README"), b"x").unwrap();
     assert_eq!(
         FileTransfer::unique_path(&dst_dir, "README")
+            .unwrap()
             .file_name()
             .unwrap()
             .to_str()
@@ -588,6 +593,7 @@ async fn t1_11_03_file_transfer_multifile_empty_file_progress_and_unique_path() 
     fs::write(dst_dir.join("dot."), b"x").unwrap();
     assert_eq!(
         FileTransfer::unique_path(&dst_dir, "dot.")
+            .unwrap()
             .file_name()
             .unwrap()
             .to_str()
@@ -972,8 +978,17 @@ async fn t1_12_03_friend_inbox_and_service_relay_migration_and_503_fallback() {
     // 1. Relay 503 falls back to ntfy preserving Cache: no; ntfy 429 fails without fallback
     let lena = FriendIdentity::create_in("Lena", Some(&ep.relay_server), ep.clone()).unwrap();
     let cancel = CancelToken::new();
+    // Default: never silently fall back from authenticated relay to unauthenticated ntfy.
     relay_srv.queue_post_error(503, "unavailable");
-    FriendInbox::post_async(&lena.as_friend(), "wnf1 fallback", false, &ep, true, &cancel)
+    assert!(
+        FriendInbox::post_async(&lena.as_friend(), "wnf1 fallback", false, false, &ep, true, &cancel)
+            .await
+            .is_err()
+    );
+    assert!(ntfy_srv.post_requests_for(&lena.topic).is_empty());
+    // Legacy opt-in fallback still reaches ntfy when explicitly requested.
+    relay_srv.queue_post_error(503, "unavailable");
+    FriendInbox::post_async(&lena.as_friend(), "wnf1 fallback", false, true, &ep, true, &cancel)
         .await
         .unwrap();
     let ntfy_posts = ntfy_srv.post_requests_for(&lena.topic);
@@ -985,7 +1000,7 @@ async fn t1_12_03_friend_inbox_and_service_relay_migration_and_503_fallback() {
     ntfy_srv.queue_post_error(429, "rate limit");
     let relay_before = relay_srv.request_count();
     assert!(
-        FriendInbox::post_async(&lena_ntfy, "wnf1 rate", true, &ep, true, &cancel)
+        FriendInbox::post_async(&lena_ntfy, "wnf1 rate", true, false, &ep, true, &cancel)
             .await
             .is_err()
     );
@@ -1022,7 +1037,7 @@ async fn t1_12_03_friend_inbox_and_service_relay_migration_and_503_fallback() {
         )
         .await;
     });
-    FriendInbox::post_async(&carol.as_friend(), "wnf1 hello-ndjson", true, &ep, true, &cancel)
+    FriendInbox::post_async(&carol.as_friend(), "wnf1 hello-ndjson", true, false, &ep, true, &cancel)
         .await
         .unwrap();
     let carol_posts = ntfy_srv.post_requests_for(&carol.topic);
@@ -1075,7 +1090,7 @@ async fn t1_12_03_friend_inbox_and_service_relay_migration_and_503_fallback() {
         .await;
     });
 
-    FriendInbox::post_async(&bob.as_friend(), "wnf1 hello-ws", true, &ep, true, &cancel)
+    FriendInbox::post_async(&bob.as_friend(), "wnf1 hello-ws", true, false, &ep, true, &cancel)
         .await
         .unwrap();
     let bob_posts = relay_srv.post_requests_for(&bob.topic);
@@ -1112,8 +1127,10 @@ async fn t1_12_03_friend_inbox_and_service_relay_migration_and_503_fallback() {
     let dir = TempDir::new_private("t1-12-03-svc");
     let bob2 = FriendIdentity::create_in("Bob2", Some(&ep.relay_server), ep.clone()).unwrap();
     let friend_bob2 = bob2.as_friend();
+    // Opting in to allow_legacy_ntfy keeps the legacy ntfy channel open alongside the relay.
     let mut settings = AppSettings {
         friends_relay: false,
+        allow_legacy_ntfy: true,
         friends: vec![friend_bob2.clone()],
         ..Default::default()
     };
@@ -1165,7 +1182,7 @@ async fn t1_12_03_friend_inbox_and_service_relay_migration_and_503_fallback() {
     ntfy_chat.text = Some("via-ntfy-after-move".to_string());
     ntfy_chat.message_id = Some(new_guid_n());
     let w_ntfy = FriendNotes::seal(&bob2, &me_ntfy_card, &ntfy_chat).unwrap();
-    FriendInbox::post_async(&me_ntfy_card, &w_ntfy, true, &ep, true, &cancel)
+    FriendInbox::post_async(&me_ntfy_card, &w_ntfy, true, false, &ep, true, &cancel)
         .await
         .unwrap();
 
@@ -1173,7 +1190,7 @@ async fn t1_12_03_friend_inbox_and_service_relay_migration_and_503_fallback() {
     relay_chat.text = Some("via-relay-after-move".to_string());
     relay_chat.message_id = Some(new_guid_n());
     let w_relay = FriendNotes::seal(&bob2, &me_relay_card, &relay_chat).unwrap();
-    FriendInbox::post_async(&me_relay_card, &w_relay, true, &ep, true, &cancel)
+    FriendInbox::post_async(&me_relay_card, &w_relay, true, false, &ep, true, &cancel)
         .await
         .unwrap();
 
@@ -1215,10 +1232,12 @@ async fn t1_12_04_friends_service_request_resend_restart_cancel_and_invite_auto_
 
     let set_a = Arc::new(Mutex::new(AppSettings {
         profile_name: Some("Alice".to_string()),
+        allow_legacy_ntfy: true,
         ..Default::default()
     }));
     let set_b = Arc::new(Mutex::new(AppSettings {
         profile_name: Some("Bob".to_string()),
+        allow_legacy_ntfy: true,
         ..Default::default()
     }));
 
@@ -2231,33 +2250,43 @@ fn t1_14_05_achievements_sync_and_friends_sync_merge() {
     assert_eq!(merged.streak_day.as_deref(), Some("2026-12-01"));
 
     // FriendsSync: add / remove / re-add
+    // Since 2.9.2 friends sync keeps only real P-256 friend keys.
+    let p256_key = || {
+        holm_core::sharing::crypto::base64url_encode(
+            &holm_core::sharing::crypto::export_p256_spki_der(
+                &holm_core::sharing::crypto::generate_p256_keypair().unwrap(),
+            )
+            .unwrap(),
+        )
+    };
+    let (key_a, key_b) = (p256_key(), p256_key());
     let f1 = Friend {
         name: "Alice".to_string(),
         topic: "wnf-a".to_string(),
-        key: "key-a".to_string(),
+        key: key_a.clone(),
         ..Default::default()
     };
     let f2 = Friend {
         name: "Bob".to_string(),
         topic: "wnf-b".to_string(),
-        key: "key-b".to_string(),
+        key: key_b.clone(),
         ..Default::default()
     };
     let mut state = SyncState {
-        friends_known: vec!["key-a".to_string()],
-        friends_added: BTreeMap::from([("key-a".to_string(), 100)]),
+        friends_known: vec![key_a.clone()],
+        friends_added: BTreeMap::from([(key_a.clone(), 100)]),
         ..Default::default()
     };
     let remote_friends = holm_core::account::FriendsPayload {
         friends: vec![holm_core::account::SyncedFriend::from_friend(&f2, 200)],
-        removed: BTreeMap::from([("key-a".to_string(), 300)]),
+        removed: BTreeMap::from([(key_a.clone(), 300)]),
     };
     let (new_list, payload, changed) =
         FriendsSync::merge(&[f1], &mut state, Some(&remote_friends), 400);
     assert!(changed);
     assert_eq!(new_list.len(), 1);
-    assert_eq!(new_list[0].key, "key-b");
-    assert!(payload.removed.contains_key("key-a"));
+    assert_eq!(new_list[0].key, key_b);
+    assert!(payload.removed.contains_key(&key_a));
 }
 
 #[tokio::test]
@@ -2630,6 +2659,7 @@ async fn t1_m2_def_safe_dns_resolver_http_loopback_client() {
         FriendInbox::post_async(
             &f,
             "wnf1 x",
+            false,
             false,
             &InboxEndpoints::default(),
             false,

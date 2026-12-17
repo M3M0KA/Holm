@@ -1,15 +1,18 @@
 //! Pure-Rust native Wayland host backend (`wayland-client` + `zwlr_layer_shell_v1` +
 //! `xdg_toplevel` + `wl_seat` + `wl_data_device` + `zxdg_output_v1` + `wp_fractional_scale_v1`
-//! + `wp_cursor_shape_v1`, zero `xkbcommon`, zero-idle-CPU `rustix::event::poll` + `eventfd`).
+//! + `wp_cursor_shape_v1` + `xdg_activation_v1` + compositor keymap via run-time `libxkbcommon`
+//! + zero-idle-CPU `rustix::event::poll` + `eventfd`).
 
 use std::collections::{HashMap, VecDeque};
-use std::ffi::c_void;
+use std::ffi::{c_char, c_void};
 use std::io::{Read, Write};
 use std::os::fd::{AsFd, OwnedFd};
+use std::os::unix::fs::FileExt;
 use std::path::PathBuf;
 use std::ptr::NonNull;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use holm_platform::{ClipPrivacy, ClipboardFormats, HitRect, NativeWindow, ScreenImage};
 use holm_platform_linux::{LinuxNotchWindowPlatform, WaylandSurfaceEntry};
@@ -18,10 +21,10 @@ use rustix::event::{EventfdFlags, PollFd, PollFlags, Timespec, eventfd, poll};
 use wayland_client::protocol::{
     wl_compositor::WlCompositor,
     wl_data_device::{self, WlDataDevice},
-    wl_data_device_manager::WlDataDeviceManager,
+    wl_data_device_manager::{DndAction, WlDataDeviceManager},
     wl_data_offer::{self, WlDataOffer},
     wl_data_source::{self, WlDataSource},
-    wl_keyboard::{self, KeyState, WlKeyboard},
+    wl_keyboard::{self, KeyState, KeymapFormat, WlKeyboard},
     wl_output::{self, WlOutput},
     wl_pointer::{self, Axis, ButtonState, WlPointer},
     wl_registry::{self, WlRegistry},
@@ -30,6 +33,10 @@ use wayland_client::protocol::{
     wl_surface::{self, WlSurface},
 };
 use wayland_client::{Connection as WlConnection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum, delegate_noop};
+use wayland_protocols::xdg::activation::v1::client::{
+    xdg_activation_token_v1::{self, XdgActivationTokenV1},
+    xdg_activation_v1::XdgActivationV1,
+};
 use wayland_protocols::wp::cursor_shape::v1::client::{
     wp_cursor_shape_device_v1::{Shape as CursorShape, WpCursorShapeDeviceV1},
     wp_cursor_shape_manager_v1::WpCursorShapeManagerV1,
@@ -60,11 +67,14 @@ use wayland_protocols_wlr::layer_shell::v1::client::{
     zwlr_layer_surface_v1::{self, Anchor, KeyboardInteractivity, ZwlrLayerSurfaceV1},
 };
 
-use super::linux_x11::{decode_uri_list, open_files_linux};
+use super::linux_x11::{
+    ClickCounter, Compose, Composed, decode_uri_list, encode_uri_list, open_files_linux,
+    x11_keysym_to_key,
+};
 use super::{
     DragOutcome, FilePickerOptions, HostBackendKind, HostClipboard, HostError, HostEvent,
     HostEventLoopDriver, HostSession, HostWaker, HostWindow, HostWindowSpec, MenuItemSpec,
-    ScreenMonitorInfo, WakerImpl,
+    ResizeEdge, ScreenMonitorInfo, WakerImpl, bgra_to_png, png_to_bgra,
 };
 
 struct EventFdWaker(Arc<OwnedFd>);
@@ -103,25 +113,58 @@ struct OfferInfo {
 
 struct ClipboardShared {
     conn: WlConnection,
+    /// Holm's own clipboard text, kept while our data source owns the selection.
     owned_text: Mutex<Option<String>>,
+    /// Holm's own clipboard picture (PNG), served like `owned_text`.
+    owned_png: Mutex<Option<Arc<Vec<u8>>>>,
+    active_source: Mutex<Option<WlDataSource>>,
     current_offer: Mutex<Option<WlDataOffer>>,
     offer_mimes: Mutex<Vec<String>>,
 }
 
 impl ClipboardShared {
+    fn owned_png(&self) -> Option<Arc<Vec<u8>>> {
+        self.owned_png.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Reads a foreign offer. Bounded, because the UI thread waits for another client here.
     fn read_offer_mime(&self, mime: &str) -> Option<Vec<u8>> {
         let offer = self
             .current_offer
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone()?;
-        let (mut reader, writer) = std::io::pipe().ok()?;
+        let (reader, writer) = std::io::pipe().ok()?;
         offer.receive(mime.to_string(), writer.as_fd());
         drop(writer);
         let _ = self.conn.flush();
-        let mut buf = Vec::new();
-        let _ = reader.read_to_end(&mut buf);
-        Some(buf)
+        read_pipe(reader, Duration::from_millis(500))
+    }
+}
+
+/// Reads a pipe to its end, giving up (None) once `timeout` has passed.
+fn read_pipe(mut reader: std::io::PipeReader, timeout: Duration) -> Option<Vec<u8>> {
+    let deadline = Instant::now() + timeout;
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 16 * 1024];
+    loop {
+        let left = deadline.checked_duration_since(Instant::now())?;
+        let ts = Timespec {
+            tv_sec: left.as_secs() as i64,
+            tv_nsec: i64::from(left.subsec_nanos()),
+        };
+        let mut fds = [PollFd::new(&reader, PollFlags::IN)];
+        match poll(&mut fds, Some(&ts)) {
+            Ok(0) => return None,
+            Ok(_) | Err(rustix::io::Errno::INTR) => {}
+            Err(_) => return None,
+        }
+        match reader.read(&mut chunk) {
+            Ok(0) => return Some(buf),
+            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => return None,
+        }
     }
 }
 
@@ -131,7 +174,6 @@ struct WaylandClipboard {
     data_device: Option<WlDataDevice>,
     qh: QueueHandle<WaylandDispatchState>,
     last_serial: Arc<Mutex<u32>>,
-    active_source: Mutex<Option<WlDataSource>>,
 }
 
 impl HostClipboard for WaylandClipboard {
@@ -154,6 +196,10 @@ impl HostClipboard for WaylandClipboard {
             .clone()
         {
             return Some(owned);
+        }
+        // Holm's own picture: its offer is answered by this thread, which would wait on itself.
+        if self.shared.owned_png().is_some() {
+            return None;
         }
         let mimes = self
             .shared
@@ -180,18 +226,8 @@ impl HostClipboard for WaylandClipboard {
             .owned_text
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = Some(text.to_string());
-        if let (Some(mgr), Some(dev)) = (&self.data_device_mgr, &self.data_device) {
-            let src = mgr.create_data_source(&self.qh, ());
-            src.offer("text/plain;charset=utf-8".to_string());
-            src.offer("UTF8_STRING".to_string());
-            src.offer("text/plain".to_string());
-            let serial = *self.last_serial.lock().unwrap_or_else(|e| e.into_inner());
-            dev.set_selection(Some(&src), serial);
-            *self.active_source.lock().unwrap_or_else(|e| e.into_inner()) = Some(src);
-            let _ = self.shared.conn.flush();
-            return true;
-        }
-        false
+        *self.shared.owned_png.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        self.offer_selection(&["text/plain;charset=utf-8", "UTF8_STRING", "text/plain"])
     }
 
     fn clear(&self) -> bool {
@@ -200,16 +236,23 @@ impl HostClipboard for WaylandClipboard {
             .owned_text
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = None;
+        *self.shared.owned_png.lock().unwrap_or_else(|e| e.into_inner()) = None;
         if let Some(dev) = &self.data_device {
             let serial = *self.last_serial.lock().unwrap_or_else(|e| e.into_inner());
             dev.set_selection(None, serial);
-            *self.active_source.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            *self.shared.active_source.lock().unwrap_or_else(|e| e.into_inner()) = None;
             let _ = self.shared.conn.flush();
         }
         true
     }
 
     fn read_image_bgra(&self) -> Option<ScreenImage> {
+        if self.shared.owned_text.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
+            return None;
+        }
+        if let Some(png) = self.shared.owned_png() {
+            return png_to_bgra(&png);
+        }
         let mimes = self
             .shared
             .offer_mimes
@@ -219,24 +262,137 @@ impl HostClipboard for WaylandClipboard {
         if !mimes.iter().any(|m| m == "image/png") {
             return None;
         }
-        let bytes = self.shared.read_offer_mime("image/png")?;
-        let img = image::load_from_memory_with_format(&bytes, image::ImageFormat::Png).ok()?;
-        let rgba = img.to_rgba8();
-        let (w, h) = rgba.dimensions();
-        let mut bgra = rgba.into_raw();
-        for px in bgra.as_chunks_mut::<4>().0 {
-            px.swap(0, 2);
-        }
-        Some(ScreenImage {
-            width: w as i32,
-            height: h as i32,
-            bgra,
-        })
+        png_to_bgra(&self.shared.read_offer_mime("image/png")?)
     }
 
-    fn set_image_bgra(&self, _img: &ScreenImage) -> bool {
-        false
+    fn set_image_bgra(&self, img: &ScreenImage) -> bool {
+        let Some(png) = bgra_to_png(img) else {
+            return false;
+        };
+        *self.shared.owned_png.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(png));
+        *self.shared.owned_text.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        self.offer_selection(&["image/png"])
     }
+}
+
+impl WaylandClipboard {
+    /// Makes a new data source with `mimes` the selection; `Send` answers from the owned data.
+    fn offer_selection(&self, mimes: &[&str]) -> bool {
+        let (Some(mgr), Some(dev)) = (&self.data_device_mgr, &self.data_device) else {
+            return false;
+        };
+        let src = mgr.create_data_source(&self.qh, ());
+        for mime in mimes {
+            src.offer((*mime).to_string());
+        }
+        let serial = *self.last_serial.lock().unwrap_or_else(|e| e.into_inner());
+        dev.set_selection(Some(&src), serial);
+        *self.shared.active_source.lock().unwrap_or_else(|e| e.into_inner()) = Some(src);
+        let _ = self.shared.conn.flush();
+        true
+    }
+}
+
+/// The compositor's keymap through libxkbcommon (loaded at run time, like the compositor does).
+struct XkbKeyboard {
+    lib: &'static xkbcommon_dl::XkbCommon,
+    ctx: *mut xkbcommon_dl::xkb_context,
+    keymap: *mut xkbcommon_dl::xkb_keymap,
+    state: *mut xkbcommon_dl::xkb_state,
+}
+
+impl XkbKeyboard {
+    fn from_fd(fd: OwnedFd, size: u32) -> Option<Self> {
+        use xkbcommon_dl::{xkb_context_flags, xkb_keymap_compile_flags, xkb_keymap_format};
+        let lib = xkbcommon_dl::xkbcommon_option()?;
+        let mut text = vec![0u8; usize::try_from(size).ok()?];
+        std::fs::File::from(fd).read_exact_at(&mut text, 0).ok()?;
+        while text.last() == Some(&0) {
+            text.pop();
+        }
+        // SAFETY: libxkbcommon calls; each pointer is checked and then owned by Self.
+        unsafe {
+            let ctx = (lib.xkb_context_new)(xkb_context_flags::XKB_CONTEXT_NO_FLAGS);
+            if ctx.is_null() {
+                return None;
+            }
+            let keymap = (lib.xkb_keymap_new_from_buffer)(
+                ctx,
+                text.as_ptr().cast::<c_char>(),
+                text.len(),
+                xkb_keymap_format::XKB_KEYMAP_FORMAT_TEXT_V1,
+                xkb_keymap_compile_flags::XKB_KEYMAP_COMPILE_NO_FLAGS,
+            );
+            if keymap.is_null() {
+                (lib.xkb_context_unref)(ctx);
+                return None;
+            }
+            let state = (lib.xkb_state_new)(keymap);
+            if state.is_null() {
+                (lib.xkb_keymap_unref)(keymap);
+                (lib.xkb_context_unref)(ctx);
+                return None;
+            }
+            Some(Self {
+                lib,
+                ctx,
+                keymap,
+                state,
+            })
+        }
+    }
+
+    fn update_mask(&mut self, depressed: u32, latched: u32, locked: u32, group: u32) {
+        // SAFETY: `state` is valid for the life of Self.
+        unsafe {
+            (self.lib.xkb_state_update_mask)(self.state, depressed, latched, locked, 0, 0, group);
+        }
+    }
+
+    /// Keysym and typed text of an evdev key code.
+    fn key(&self, evdev: u32) -> (u32, Option<String>) {
+        let code = evdev + 8;
+        // SAFETY: `state` is valid; the buffer is sized from the first call.
+        unsafe {
+            let sym = (self.lib.xkb_state_key_get_one_sym)(self.state, code);
+            let len = (self.lib.xkb_state_key_get_utf8)(self.state, code, std::ptr::null_mut(), 0);
+            let len = usize::try_from(len).unwrap_or(0);
+            if len == 0 {
+                return (sym, None);
+            }
+            let mut buf = vec![0u8; len + 1];
+            (self.lib.xkb_state_key_get_utf8)(self.state, code, buf.as_mut_ptr().cast(), buf.len());
+            buf.truncate(len);
+            let text = String::from_utf8(buf)
+                .ok()
+                .filter(|t| !t.chars().any(char::is_control));
+            (sym, text)
+        }
+    }
+
+    fn repeats(&self, evdev: u32) -> bool {
+        // SAFETY: `keymap` is valid for the life of Self.
+        unsafe { (self.lib.xkb_keymap_key_repeats)(self.keymap, evdev + 8) != 0 }
+    }
+}
+
+impl Drop for XkbKeyboard {
+    fn drop(&mut self) {
+        // SAFETY: released once, in reverse order of creation.
+        unsafe {
+            (self.lib.xkb_state_unref)(self.state);
+            (self.lib.xkb_keymap_unref)(self.keymap);
+            (self.lib.xkb_context_unref)(self.ctx);
+        }
+    }
+}
+
+/// A held key the host repeats itself; Wayland leaves key repeat to clients.
+struct KeyRepeat {
+    key: u32,
+    events: Vec<HostEvent>,
+    next: Instant,
+    interval: Duration,
 }
 
 struct WaylandDispatchState {
@@ -255,6 +411,7 @@ struct WaylandDispatchState {
     cursor_shape_mgr: Option<WpCursorShapeManagerV1>,
     cursor_shape_dev: Option<WpCursorShapeDeviceV1>,
     decoration_mgr: Option<ZxdgDecorationManagerV1>,
+    activation: Option<XdgActivationV1>,
 
     outputs: HashMap<u32, OutputInfo>,
     surface_roles: HashMap<u32, SurfaceRole>,
@@ -267,19 +424,30 @@ struct WaylandDispatchState {
     modifiers: Modifiers,
     caps_lock: bool,
     last_serial: Arc<Mutex<u32>>,
-    last_pointer_enter_serial: u32,
+    pointer_enter_serial: Arc<AtomicU32>,
+    clicks: ClickCounter,
+    xkb: Option<XkbKeyboard>,
+    compose: Option<Compose>,
+    /// (rate per second, delay ms) from wl_keyboard.repeat_info.
+    repeat_info: (i32, i32),
+    repeat: Option<KeyRepeat>,
 
     offers: HashMap<u32, OfferInfo>,
     dnd_offer: Option<WlDataOffer>,
     dnd_role: Option<SurfaceRole>,
     dnd_pos: (f64, f64),
+    dnd_enter_serial: u32,
+    dnd_accepted: bool,
 
     clipboard_shared: Option<Arc<ClipboardShared>>,
     events: VecDeque<HostEvent>,
+    /// Events produced off the UI thread (drops), plus the waker that announces them.
+    pending_extra: Arc<Mutex<VecDeque<HostEvent>>>,
+    waker: Option<HostWaker>,
 }
 
 impl WaylandDispatchState {
-    fn new(last_serial: Arc<Mutex<u32>>) -> Self {
+    fn new(last_serial: Arc<Mutex<u32>>, pending_extra: Arc<Mutex<VecDeque<HostEvent>>>) -> Self {
         Self {
             compositor: None,
             shm: None,
@@ -296,6 +464,7 @@ impl WaylandDispatchState {
             cursor_shape_mgr: None,
             cursor_shape_dev: None,
             decoration_mgr: None,
+            activation: None,
             outputs: HashMap::new(),
             surface_roles: HashMap::new(),
             surface_scales: HashMap::new(),
@@ -306,13 +475,68 @@ impl WaylandDispatchState {
             modifiers: Modifiers::empty(),
             caps_lock: false,
             last_serial,
-            last_pointer_enter_serial: 0,
+            pointer_enter_serial: Arc::new(AtomicU32::new(0)),
+            clicks: ClickCounter::default(),
+            xkb: None,
+            compose: Compose::new(),
+            repeat_info: (25, 600),
+            repeat: None,
             offers: HashMap::new(),
             dnd_offer: None,
             dnd_role: None,
             dnd_pos: (0.0, 0.0),
+            dnd_enter_serial: 0,
+            dnd_accepted: false,
             clipboard_shared: None,
             events: VecDeque::new(),
+            pending_extra,
+            waker: None,
+        }
+    }
+
+    fn surface_id_of(&self, role: SurfaceRole) -> Option<u32> {
+        self.surface_roles
+            .iter()
+            .find_map(|(&sid, &r)| (r == role).then_some(sid))
+    }
+
+    /// Logical size and scale of a configured surface; remembered for later scale changes.
+    fn resized(&mut self, role: SurfaceRole, width: u32, height: u32) {
+        let sid = self.surface_id_of(role);
+        let scale = sid
+            .and_then(|sid| self.surface_scales.get(&sid).copied())
+            .unwrap_or(1.0);
+        if let Some(sid) = sid {
+            self.surface_sizes.insert(sid, (width, height));
+        }
+        self.events.push_back(HostEvent::Resized {
+            role,
+            width,
+            height,
+            scale,
+        });
+    }
+
+    /// The text a key types (keymap from the compositor, else the built-in US table).
+    fn key_down(&mut self, key: u32) -> (KeyCode, Option<String>) {
+        let Some(ref xkb) = self.xkb else {
+            let shift = self.modifiers.contains(Modifiers::SHIFT);
+            return evdev_to_key(key, shift ^ self.caps_lock, shift);
+        };
+        let (sym, text) = xkb.key(key);
+        let code = x11_keysym_to_key(sym).0;
+        match self.compose.as_mut().map(|c| c.feed(sym)) {
+            Some(Composed::Swallow) => (code, None),
+            Some(Composed::Text(t)) => (code, Some(t)),
+            _ => (code, text),
+        }
+    }
+
+    fn key_repeats(&self, key: u32) -> bool {
+        match self.xkb {
+            Some(ref xkb) => xkb.repeats(key),
+            // Ctrl, Shift, Alt, Super and Caps Lock in evdev codes.
+            None => !matches!(key, 29 | 42 | 54 | 56 | 58 | 97 | 100 | 125 | 126),
         }
     }
 
@@ -359,6 +583,25 @@ delegate_noop!(WaylandDispatchState: ignore WpCursorShapeManagerV1);
 delegate_noop!(WaylandDispatchState: ignore WpCursorShapeDeviceV1);
 delegate_noop!(WaylandDispatchState: ignore ZxdgDecorationManagerV1);
 delegate_noop!(WaylandDispatchState: ignore ZxdgToplevelDecorationV1);
+delegate_noop!(WaylandDispatchState: ignore XdgActivationV1);
+
+impl Dispatch<XdgActivationTokenV1, WlSurface> for WaylandDispatchState {
+    fn event(
+        state: &mut Self,
+        token: &XdgActivationTokenV1,
+        event: xdg_activation_token_v1::Event,
+        surface: &WlSurface,
+        _: &WlConnection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let xdg_activation_token_v1::Event::Done { token: t } = event {
+            if let Some(ref act) = state.activation {
+                act.activate(t, surface);
+            }
+            token.destroy();
+        }
+    }
+}
 
 impl Dispatch<WlRegistry, ()> for WaylandDispatchState {
     fn event(
@@ -444,6 +687,10 @@ impl Dispatch<WlRegistry, ()> for WaylandDispatchState {
                     state.cursor_shape_mgr =
                         Some(registry.bind::<WpCursorShapeManagerV1, _, _>(name, version.min(1), qh, ()));
                 }
+                "xdg_activation_v1" if state.activation.is_none() => {
+                    state.activation =
+                        Some(registry.bind::<XdgActivationV1, _, _>(name, version.min(1), qh, ()));
+                }
                 "zxdg_decoration_manager_v1" if state.decoration_mgr.is_none() => {
                     state.decoration_mgr = Some(
                         registry.bind::<ZxdgDecorationManagerV1, _, _>(name, version.min(1), qh, ()),
@@ -515,17 +762,7 @@ impl Dispatch<XdgToplevel, SurfaceRole> for WaylandDispatchState {
     ) {
         match event {
             xdg_toplevel::Event::Configure { width, height, .. } if width > 0 && height > 0 => {
-                let scale = state
-                    .surface_roles
-                    .iter()
-                    .find_map(|(sid, &r)| (r == *role).then(|| *state.surface_scales.get(sid).unwrap_or(&1.0)))
-                    .unwrap_or(1.0);
-                state.events.push_back(HostEvent::Resized {
-                    role: *role,
-                    width: width as u32,
-                    height: height as u32,
-                    scale,
-                });
+                state.resized(*role, width as u32, height as u32);
             }
             xdg_toplevel::Event::Close => {
                 state.events.push_back(HostEvent::CloseRequested(*role));
@@ -551,18 +788,8 @@ impl Dispatch<ZwlrLayerSurfaceV1, SurfaceRole> for WaylandDispatchState {
                 height,
             } => {
                 layer.ack_configure(serial);
-                let scale = state
-                    .surface_roles
-                    .iter()
-                    .find_map(|(sid, &r)| (r == *role).then(|| *state.surface_scales.get(sid).unwrap_or(&1.0)))
-                    .unwrap_or(1.0);
                 if width > 0 && height > 0 {
-                    state.events.push_back(HostEvent::Resized {
-                        role: *role,
-                        width,
-                        height,
-                        scale,
-                    });
+                    state.resized(*role, width, height);
                 }
                 state.events.push_back(HostEvent::WindowReady(*role));
                 state.events.push_back(HostEvent::RedrawRequested(*role));
@@ -731,7 +958,7 @@ impl Dispatch<WlPointer, ()> for WaylandDispatchState {
                 surface_y,
             } => {
                 *state.last_serial.lock().unwrap_or_else(|e| e.into_inner()) = serial;
-                state.last_pointer_enter_serial = serial;
+                state.pointer_enter_serial.store(serial, Ordering::Relaxed);
                 state.pointer_pos = (surface_x, surface_y);
                 let sid = surface.id().protocol_id();
                 state.pointer_role = state.surface_roles.get(&sid).copied();
@@ -774,18 +1001,23 @@ impl Dispatch<WlPointer, ()> for WaylandDispatchState {
                         0x110 => Some(PointerButton::Left),
                         0x111 => Some(PointerButton::Right),
                         0x112 => Some(PointerButton::Middle),
+                        // BTN_SIDE, or BTN_BACK on mice that name it so.
+                        0x113 | 0x116 => Some(PointerButton::Back),
                         _ => None,
                     };
                     if let (Some(button), WEnum::Value(st)) = (btn, btn_state) {
                         let (x, y) = state.pointer_pos;
                         match st {
-                            ButtonState::Pressed => state.events.push_back(HostEvent::PointerDown {
-                                role,
-                                x,
-                                y,
-                                button,
-                                click_count: 1,
-                            }),
+                            ButtonState::Pressed => {
+                                let click_count = state.clicks.press(Instant::now(), role, button, x, y);
+                                state.events.push_back(HostEvent::PointerDown {
+                                    role,
+                                    x,
+                                    y,
+                                    button,
+                                    click_count,
+                                });
+                            }
                             ButtonState::Released => state.events.push_back(HostEvent::PointerUp {
                                 role,
                                 x,
@@ -844,7 +1076,21 @@ impl Dispatch<WlKeyboard, ()> for WaylandDispatchState {
                     });
                 }
             }
+            wl_keyboard::Event::Keymap {
+                format: WEnum::Value(KeymapFormat::XkbV1),
+                fd,
+                size,
+            } => {
+                state.xkb = XkbKeyboard::from_fd(fd, size);
+                if state.xkb.is_none() {
+                    tracing::warn!("libxkbcommon unavailable, using the built-in US keyboard layout");
+                }
+            }
+            wl_keyboard::Event::RepeatInfo { rate, delay } => {
+                state.repeat_info = (rate, delay);
+            }
             wl_keyboard::Event::Leave { .. } => {
+                state.repeat = None;
                 if let Some(role) = state.keyboard_role.take() {
                     state.events.push_back(HostEvent::Focused {
                         role,
@@ -854,9 +1100,14 @@ impl Dispatch<WlKeyboard, ()> for WaylandDispatchState {
             }
             wl_keyboard::Event::Modifiers {
                 mods_depressed,
+                mods_latched,
                 mods_locked,
+                group,
                 ..
             } => {
+                if let Some(ref mut xkb) = state.xkb {
+                    xkb.update_mask(mods_depressed, mods_latched, mods_locked, group);
+                }
                 let mut m = Modifiers::empty();
                 if (mods_depressed & 1) != 0 {
                     m |= Modifiers::SHIFT;
@@ -881,21 +1132,35 @@ impl Dispatch<WlKeyboard, ()> for WaylandDispatchState {
             } => {
                 *state.last_serial.lock().unwrap_or_else(|e| e.into_inner()) = serial;
                 if let Some(role) = state.keyboard_role {
-                    let shift = state.modifiers.contains(Modifiers::SHIFT) ^ state.caps_lock;
-                    let (code, text) = evdev_to_key(key, shift, state.modifiers.contains(Modifiers::SHIFT));
-                    state.events.push_back(HostEvent::KeyDown {
+                    let (code, text) = state.key_down(key);
+                    let mut events = vec![HostEvent::KeyDown {
                         role,
                         key: code,
                         modifiers: state.modifiers,
-                    });
+                    }];
                     if let Some(t) = text
                         && !state.modifiers.contains(Modifiers::CTRL)
                         && !state.modifiers.contains(Modifiers::ALT)
                         && !state.modifiers.contains(Modifiers::SUPER)
                     {
-                        state.events.push_back(HostEvent::TextInput { role, text: t });
+                        events.push(HostEvent::TextInput { role, text: t });
                     }
+                    let (rate, delay) = state.repeat_info;
+                    state.repeat = (rate > 0 && state.key_repeats(key)).then(|| KeyRepeat {
+                        key,
+                        events: events.clone(),
+                        next: Instant::now() + Duration::from_millis(u64::try_from(delay).unwrap_or(0)),
+                        interval: Duration::from_secs(1) / rate.unsigned_abs(),
+                    });
+                    state.events.extend(events);
                 }
+            }
+            wl_keyboard::Event::Key {
+                key,
+                state: WEnum::Value(KeyState::Released),
+                ..
+            } if state.repeat.as_ref().is_some_and(|r| r.key == key) => {
+                state.repeat = None;
             }
             _ => {}
         }
@@ -926,20 +1191,40 @@ impl Dispatch<WlDataOffer, ()> for WaylandDispatchState {
 impl Dispatch<WlDataSource, ()> for WaylandDispatchState {
     fn event(
         state: &mut Self,
-        _: &WlDataSource,
+        source: &WlDataSource,
         event: wl_data_source::Event,
         _: &(),
         _: &WlConnection,
         _: &QueueHandle<Self>,
     ) {
-        if let wl_data_source::Event::Send { fd, .. } = event {
-            let text = state
-                .clipboard_shared
-                .as_ref()
-                .and_then(|c| c.owned_text.lock().unwrap_or_else(|e| e.into_inner()).clone())
-                .unwrap_or_default();
-            let mut file = std::fs::File::from(fd);
-            let _ = file.write_all(text.as_bytes());
+        let Some(shared) = state.clipboard_shared.as_ref() else {
+            return;
+        };
+        match event {
+            wl_data_source::Event::Send { mime_type, fd } => {
+                let png = shared.owned_png().filter(|_| mime_type == "image/png");
+                let text = shared
+                    .owned_text
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone()
+                    .unwrap_or_default();
+                // Off the UI thread: a reader that never drains the pipe must not freeze Holm.
+                std::thread::spawn(move || {
+                    let bytes = png.as_deref().map_or(text.as_bytes(), Vec::as_slice);
+                    let _ = std::fs::File::from(fd).write_all(bytes);
+                });
+            }
+            wl_data_source::Event::Cancelled => {
+                let mut active = shared.active_source.lock().unwrap_or_else(|e| e.into_inner());
+                if active.as_ref() == Some(source) {
+                    *active = None;
+                    *shared.owned_text.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                    *shared.owned_png.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                }
+                source.destroy();
+            }
+            _ => {}
         }
     }
 }
@@ -958,8 +1243,8 @@ impl Dispatch<WlDataDevice, ()> for WaylandDispatchState {
                 state.offers.insert(id.id().protocol_id(), OfferInfo { mimes: Vec::new() });
             }
             wl_data_device::Event::Selection { id } => {
+                // owned_text stays: this may be our own source; Cancelled tells us when it is not.
                 if let Some(ref shared) = state.clipboard_shared {
-                    *shared.owned_text.lock().unwrap_or_else(|e| e.into_inner()) = None;
                     let mimes = id
                         .as_ref()
                         .and_then(|o| state.offers.get(&o.id().protocol_id()))
@@ -971,15 +1256,24 @@ impl Dispatch<WlDataDevice, ()> for WaylandDispatchState {
                 state.events.push_back(HostEvent::ClipboardReady);
             }
             wl_data_device::Event::Enter {
+                serial,
                 surface,
                 x,
                 y,
                 id,
-                ..
             } => {
                 state.dnd_role = state.surface_roles.get(&surface.id().protocol_id()).copied();
                 state.dnd_pos = (x, y);
+                state.dnd_enter_serial = serial;
+                state.dnd_accepted = id.as_ref().is_some_and(|o| {
+                    state
+                        .offers
+                        .get(&o.id().protocol_id())
+                        .is_some_and(|i| i.mimes.iter().any(|m| m == "text/uri-list"))
+                });
                 if let Some(ref offer) = id {
+                    // Without accept, wlroots and others never send the drop.
+                    offer.accept(serial, state.dnd_accepted.then(|| "text/uri-list".to_string()));
                     offer.set_actions(
                         wayland_client::protocol::wl_data_device_manager::DndAction::Copy,
                         wayland_client::protocol::wl_data_device_manager::DndAction::Copy,
@@ -997,6 +1291,12 @@ impl Dispatch<WlDataDevice, ()> for WaylandDispatchState {
             }
             wl_data_device::Event::Motion { x, y, .. } => {
                 state.dnd_pos = (x, y);
+                if let Some(ref offer) = state.dnd_offer {
+                    offer.accept(
+                        state.dnd_enter_serial,
+                        state.dnd_accepted.then(|| "text/uri-list".to_string()),
+                    );
+                }
                 if let Some(role) = state.dnd_role {
                     state.events.push_back(HostEvent::DragOver {
                         role,
@@ -1010,27 +1310,89 @@ impl Dispatch<WlDataDevice, ()> for WaylandDispatchState {
                 if let Some(role) = state.dnd_role.take() {
                     state.events.push_back(HostEvent::DragLeave(role));
                 }
-                state.dnd_offer = None;
-            }
-            wl_data_device::Event::Drop => {
-                if let (Some(role), Some(offer), Some(shared)) =
-                    (state.dnd_role, state.dnd_offer.take(), &state.clipboard_shared)
-                {
-                    let (x, y) = state.dnd_pos;
-                    if let Ok((mut reader, writer)) = std::io::pipe() {
-                        offer.receive("text/uri-list".to_string(), writer.as_fd());
-                        drop(writer);
-                        let _ = shared.conn.flush();
-                        let mut raw = Vec::new();
-                        let _ = reader.read_to_end(&mut raw);
-                        let paths = decode_uri_list(&raw);
-                        if !paths.is_empty() {
-                            state.events.push_back(HostEvent::Drop { role, x, y, paths });
-                        }
-                    }
-                    offer.finish();
+                if let Some(offer) = state.dnd_offer.take() {
+                    offer.destroy();
                 }
             }
+            wl_data_device::Event::Drop => {
+                let (Some(role), Some(offer)) = (state.dnd_role.take(), state.dnd_offer.take()) else {
+                    return;
+                };
+                let pipe = std::io::pipe().ok().filter(|_| state.dnd_accepted);
+                let (Some((reader, writer)), Some(shared)) = (pipe, &state.clipboard_shared) else {
+                    offer.destroy();
+                    state.events.push_back(HostEvent::DragLeave(role));
+                    return;
+                };
+                offer.receive("text/uri-list".to_string(), writer.as_fd());
+                drop(writer);
+                let _ = shared.conn.flush();
+                let conn = shared.conn.clone();
+                let queue = Arc::clone(&state.pending_extra);
+                let waker = state.waker.clone();
+                let (x, y) = state.dnd_pos;
+                // The source app may take its time; read off the UI thread, then wake the loop.
+                std::thread::spawn(move || {
+                    let raw = read_pipe(reader, Duration::from_secs(10)).unwrap_or_default();
+                    offer.finish();
+                    offer.destroy();
+                    let _ = conn.flush();
+                    let paths = decode_uri_list(&raw);
+                    let ev = if paths.is_empty() {
+                        HostEvent::DragLeave(role)
+                    } else {
+                        HostEvent::Drop { role, x, y, paths }
+                    };
+                    queue.lock().unwrap_or_else(|e| e.into_inner()).push_back(ev);
+                    if let Some(w) = waker {
+                        w.wake();
+                    }
+                });
+            }
+            _ => {}
+        }
+    }
+}
+
+/// A file drag out of Holm: what the compositor tells its data source.
+#[derive(Default)]
+struct DragSource {
+    uris: Arc<Vec<u8>>,
+    action: Option<DndAction>,
+    dropped: bool,
+    done: Option<DragOutcome>,
+}
+
+impl DragSource {
+    fn outcome(&self) -> DragOutcome {
+        match self.action {
+            Some(a) if a.contains(DndAction::Move) => DragOutcome::Move,
+            _ => DragOutcome::Copy,
+        }
+    }
+}
+
+impl Dispatch<WlDataSource, ()> for DragSource {
+    fn event(
+        state: &mut Self,
+        _: &WlDataSource,
+        event: wl_data_source::Event,
+        _: &(),
+        _: &WlConnection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            wl_data_source::Event::Send { fd, .. } => {
+                let uris = Arc::clone(&state.uris);
+                // Off this thread: a reader that never drains the pipe must not freeze Holm.
+                std::thread::spawn(move || {
+                    let _ = std::fs::File::from(fd).write_all(&uris);
+                });
+            }
+            wl_data_source::Event::Action { dnd_action: WEnum::Value(a) } => state.action = Some(a),
+            wl_data_source::Event::DndDropPerformed => state.dropped = true,
+            wl_data_source::Event::DndFinished => state.done = Some(state.outcome()),
+            wl_data_source::Event::Cancelled => state.done = Some(DragOutcome::None),
             _ => {}
         }
     }
@@ -1047,7 +1409,14 @@ pub struct WaylandWindow {
     fractional_scale: Option<WpFractionalScaleV1>,
     seat: Option<WlSeat>,
     cursor_shape_dev: Option<WpCursorShapeDeviceV1>,
+    data_device_mgr: Option<WlDataDeviceManager>,
+    data_device: Option<WlDataDevice>,
     last_serial: Arc<Mutex<u32>>,
+    pointer_enter_serial: Arc<AtomicU32>,
+    activation: Option<XdgActivationV1>,
+    qh: QueueHandle<WaylandDispatchState>,
+    /// Logical origin of the output a layer surface sits on; its margins are relative to it.
+    output_origin: (i32, i32),
     native: NativeWindow,
     spec: HostWindowSpec,
     size: (u32, u32),
@@ -1084,7 +1453,7 @@ impl HostWindow for WaylandWindow {
         self.spec.position = Some((x, y));
         if let Some(ref layer) = self.layer_surface {
             layer.set_anchor(Anchor::Top | Anchor::Left);
-            layer.set_margin(y, 0, 0, x);
+            layer.set_margin(y - self.output_origin.1, 0, 0, x - self.output_origin.0);
             self.surface.commit();
             let _ = self.conn.flush();
         }
@@ -1097,9 +1466,7 @@ impl HostWindow for WaylandWindow {
         if let Some(ref layer) = self.layer_surface {
             layer.set_size(w, h);
         }
-        if let Some(ref vp) = self.viewport {
-            vp.set_destination(w as i32, h as i32);
-        }
+        self.apply_scale();
         self.surface.commit();
         let _ = self.conn.flush();
     }
@@ -1124,7 +1491,19 @@ impl HostWindow for WaylandWindow {
         }
     }
 
-    fn activate(&mut self) {}
+    fn activate(&mut self) {
+        // xdg-activation: the compositor answers with a token, then Holm activates (see Done).
+        if let Some(ref act) = self.activation {
+            let token = act.get_activation_token(&self.qh, self.surface.clone());
+            if let Some(ref seat) = self.seat {
+                let serial = *self.last_serial.lock().unwrap_or_else(|e| e.into_inner());
+                token.set_serial(serial, seat);
+            }
+            token.set_surface(&self.surface);
+            token.commit();
+            let _ = self.conn.flush();
+        }
+    }
 
     fn begin_move_drag(&mut self) {
         if let (Some(top), Some(seat)) = (&self.xdg_toplevel, &self.seat) {
@@ -1134,9 +1513,29 @@ impl HostWindow for WaylandWindow {
         }
     }
 
+    fn begin_resize_drag(&mut self, edge: ResizeEdge) {
+        if let (Some(top), Some(seat)) = (&self.xdg_toplevel, &self.seat) {
+            use xdg_toplevel::ResizeEdge as E;
+            let serial = *self.last_serial.lock().unwrap_or_else(|e| e.into_inner());
+            let edge = match edge {
+                ResizeEdge::Top => E::Top,
+                ResizeEdge::Bottom => E::Bottom,
+                ResizeEdge::Left => E::Left,
+                ResizeEdge::Right => E::Right,
+                ResizeEdge::TopLeft => E::TopLeft,
+                ResizeEdge::TopRight => E::TopRight,
+                ResizeEdge::BottomLeft => E::BottomLeft,
+                ResizeEdge::BottomRight => E::BottomRight,
+            };
+            top.resize(seat, serial, edge);
+            let _ = self.conn.flush();
+        }
+    }
+
     fn set_cursor(&mut self, cursor: CursorKind) {
         if let Some(ref dev) = self.cursor_shape_dev {
-            let serial = *self.last_serial.lock().unwrap_or_else(|e| e.into_inner());
+            // set_shape must carry the serial of the pointer's enter event.
+            let serial = self.pointer_enter_serial.load(Ordering::Relaxed);
             let shape = match cursor {
                 CursorKind::Default => CursorShape::Default,
                 CursorKind::Pointer => CursorShape::Pointer,
@@ -1144,6 +1543,8 @@ impl HostWindow for WaylandWindow {
                 CursorKind::Move => CursorShape::Move,
                 CursorKind::EwResize => CursorShape::EwResize,
                 CursorKind::NsResize => CursorShape::NsResize,
+                CursorKind::NwseResize => CursorShape::NwseResize,
+                CursorKind::NeswResize => CursorShape::NeswResize,
                 CursorKind::Grab => CursorShape::Grab,
                 CursorKind::Grabbing => CursorShape::Grabbing,
                 CursorKind::Crosshair => CursorShape::Crosshair,
@@ -1164,8 +1565,70 @@ impl HostWindow for WaylandWindow {
             .push_back(HostEvent::RedrawRequested(self.spec.role));
     }
 
-    fn start_file_drag(&mut self, _paths: &[PathBuf]) -> DragOutcome {
-        DragOutcome::None
+    fn start_file_drag(&mut self, paths: &[PathBuf]) -> DragOutcome {
+        let uris = encode_uri_list(paths);
+        // Drop actions and the finish event need version 3.
+        let (Some(mgr), Some(dev)) = (&self.data_device_mgr, &self.data_device) else {
+            return DragOutcome::None;
+        };
+        if uris.is_empty() || mgr.version() < 3 {
+            return DragOutcome::None;
+        }
+        // The drag's own queue, waited on here like the modal Win32 drag; the main queue keeps
+        // its events until the loop runs again.
+        let mut queue = self.conn.new_event_queue::<DragSource>();
+        let source = mgr.create_data_source(&queue.handle(), ());
+        source.offer("text/uri-list".to_string());
+        source.set_actions(DndAction::Copy | DndAction::Move);
+        let serial = *self.last_serial.lock().unwrap_or_else(|e| e.into_inner());
+        dev.start_drag(Some(&source), &self.surface, None, serial);
+        let mut drag = DragSource {
+            uris: Arc::new(uris.into_bytes()),
+            ..DragSource::default()
+        };
+        let mut dropped_at: Option<Instant> = None;
+        let outcome = loop {
+            if queue.dispatch_pending(&mut drag).is_err() {
+                break DragOutcome::None;
+            }
+            if let Some(done) = drag.done {
+                break done;
+            }
+            if drag.dropped {
+                let at = *dropped_at.get_or_insert_with(Instant::now);
+                // A target that never says it is done doesn't hold Holm for long.
+                if at.elapsed() > Duration::from_secs(5) {
+                    break drag.outcome();
+                }
+            }
+            let _ = self.conn.flush();
+            let Some(guard) = queue.prepare_read() else {
+                continue;
+            };
+            let ready = {
+                let fd = guard.connection_fd();
+                let mut fds = [PollFd::new(&fd, PollFlags::IN)];
+                let ts = Timespec { tv_sec: 0, tv_nsec: 100_000_000 };
+                matches!(poll(&mut fds, Some(&ts)), Ok(n) if n > 0)
+            };
+            if ready {
+                if let Err(err) = guard.read() {
+                    let would_block = matches!(
+                        err,
+                        wayland_client::backend::WaylandError::Io(ref e)
+                            if e.kind() == std::io::ErrorKind::WouldBlock
+                    );
+                    if !would_block {
+                        break DragOutcome::None;
+                    }
+                }
+            } else {
+                drop(guard);
+            }
+        };
+        source.destroy();
+        let _ = self.conn.flush();
+        outcome
     }
 
     fn close(&mut self) {
@@ -1189,6 +1652,17 @@ impl HostWindow for WaylandWindow {
         }
         self.surface.destroy();
         let _ = self.conn.flush();
+    }
+}
+
+impl WaylandWindow {
+    /// Shows the scale-sized buffer at the logical size: a viewport, or an integer buffer scale.
+    fn apply_scale(&self) {
+        let (w, h) = self.size;
+        match self.viewport {
+            Some(ref vp) => vp.set_destination(w as i32, h as i32),
+            None => self.surface.set_buffer_scale(self.scale.round().max(1.0) as i32),
+        }
     }
 }
 
@@ -1247,6 +1721,7 @@ impl HostSession for WaylandSession {
             .map(|fm| fm.get_fractional_scale(&surface, &self.qh, sid));
 
         let mut layer_surface = None;
+        let mut output_origin = (0, 0);
         let mut xdg_surface = None;
         let mut xdg_toplevel = None;
         let mut xdg_decoration = None;
@@ -1258,9 +1733,18 @@ impl HostSession for WaylandSession {
                     .layer_shell
                     .as_ref()
                     .ok_or(HostError::Unsupported("zwlr_layer_shell_v1 unavailable"))?;
+                // Pin the surface to the output holding its position; margins are output-relative.
+                let output = spec.position.and_then(|(x, y)| {
+                    self.state.outputs.values().find(|o| {
+                        (o.x..o.x + o.width).contains(&x) && (o.y..o.y + o.height).contains(&y)
+                    })
+                });
+                if let Some(o) = output {
+                    output_origin = (o.x, o.y);
+                }
                 let ls = shell.get_layer_surface(
                     &surface,
-                    None,
+                    output.and_then(|o| o.wl_output.as_ref()),
                     Layer::Overlay,
                     "holm".to_string(),
                     &self.qh,
@@ -1273,7 +1757,7 @@ impl HostSession for WaylandSession {
                 } else {
                     if let Some((x, y)) = spec.position {
                         ls.set_anchor(Anchor::Top | Anchor::Left);
-                        ls.set_margin(y, 0, 0, x);
+                        ls.set_margin(y - output_origin.1, 0, 0, x - output_origin.0);
                     } else {
                         ls.set_anchor(Anchor::Top);
                     }
@@ -1308,6 +1792,11 @@ impl HostSession for WaylandSession {
             }
         }
 
+        let size = (spec.width.max(1), spec.height.max(1));
+        match viewport {
+            Some(ref vp) => vp.set_destination(size.0 as i32, size.1 as i32),
+            None => surface.set_buffer_scale(init_scale.round().max(1.0) as i32),
+        }
         surface.commit();
         let _ = self.conn.flush();
 
@@ -1332,7 +1821,6 @@ impl HostSession for WaylandSession {
             );
         }
 
-        let size = (spec.width.max(1), spec.height.max(1));
         self.windows.insert(
             role,
             WaylandWindow {
@@ -1346,7 +1834,13 @@ impl HostSession for WaylandSession {
                 fractional_scale,
                 seat: self.state.seat.clone(),
                 cursor_shape_dev: self.state.cursor_shape_dev.clone(),
+                data_device_mgr: self.state.data_device_mgr.clone(),
+                data_device: self.state.data_device.clone(),
                 last_serial: Arc::clone(&self.state.last_serial),
+                pointer_enter_serial: Arc::clone(&self.state.pointer_enter_serial),
+                activation: self.state.activation.clone(),
+                qh: self.qh.clone(),
+                output_origin,
                 native,
                 spec,
                 size,
@@ -1398,8 +1892,14 @@ impl HostSession for WaylandSession {
         &mut self,
         _parent: Option<SurfaceRole>,
         options: &FilePickerOptions,
-    ) -> Vec<PathBuf> {
-        open_files_linux(options)
+        request: u64,
+    ) {
+        open_files_linux(
+            options,
+            request,
+            Arc::clone(&self.pending_extra),
+            self.waker.clone(),
+        );
     }
 
     fn quit(&mut self) {
@@ -1427,10 +1927,13 @@ impl WaylandHostDriver {
         let _registry = display.get_registry(&qh, ());
 
         let last_serial = Arc::new(Mutex::new(0u32));
-        let mut state = WaylandDispatchState::new(Arc::clone(&last_serial));
+        let pending_extra = Arc::new(Mutex::new(VecDeque::new()));
+        let mut state = WaylandDispatchState::new(Arc::clone(&last_serial), Arc::clone(&pending_extra));
         let clip_shared = Arc::new(ClipboardShared {
             conn: conn.clone(),
             owned_text: Mutex::new(None),
+            owned_png: Mutex::new(None),
+            active_source: Mutex::new(None),
             current_offer: Mutex::new(None),
             offer_mimes: Mutex::new(Vec::new()),
         });
@@ -1452,13 +1955,13 @@ impl WaylandHostDriver {
                 .map_err(|e| HostError::Io(std::io::Error::from_raw_os_error(e.raw_os_error())))?,
         );
         let waker = HostWaker::new(Arc::new(EventFdWaker(Arc::clone(&wake_fd))));
+        state.waker = Some(waker.clone());
         let clipboard = WaylandClipboard {
             shared: clip_shared,
             data_device_mgr: state.data_device_mgr.clone(),
             data_device: state.data_device.clone(),
             qh: qh.clone(),
             last_serial,
-            active_source: Mutex::new(None),
         };
 
         Ok(Self {
@@ -1473,7 +1976,7 @@ impl WaylandHostDriver {
                 clipboard,
                 linux_notch_platform,
                 windows: HashMap::new(),
-                pending_extra: Arc::new(Mutex::new(VecDeque::new())),
+                pending_extra,
                 quit: false,
             },
         })
@@ -1498,7 +2001,7 @@ impl HostEventLoopDriver for WaylandHostDriver {
     }
 
     fn wait_and_drain(&mut self, timeout: Option<Duration>, out: &mut Vec<HostEvent>) {
-        let _ = self.queue.dispatch_pending(&mut self.session.state);
+        let mut dead = self.queue.dispatch_pending(&mut self.session.state).is_err();
         let _ = self.session.conn.flush();
 
         let has_pending = !self.session.state.events.is_empty()
@@ -1509,7 +2012,18 @@ impl HostEventLoopDriver for WaylandHostDriver {
                 .unwrap_or_else(|e| e.into_inner())
                 .is_empty();
 
-        if !has_pending && !self.session.quit {
+        if !has_pending && !self.session.quit && !dead {
+            // A held key wakes the loop for its next repeat.
+            let repeat_wait = self
+                .session
+                .state
+                .repeat
+                .as_ref()
+                .map(|r| r.next.saturating_duration_since(Instant::now()));
+            let timeout = match (timeout, repeat_wait) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
             if let Some(guard) = self.session.conn.prepare_read() {
                 let backend = self.session.conn.backend();
                 let wl_fd = backend.poll_fd();
@@ -1523,20 +2037,55 @@ impl HostEventLoopDriver for WaylandHostDriver {
                 });
                 let _ = poll(&mut fds, ts.as_ref());
 
-                if !fds[0].revents().is_empty() {
-                    let _ = guard.read();
+                let wl_events = fds[0].revents();
+                if wl_events.intersects(PollFlags::IN) {
+                    if let Err(err) = guard.read() {
+                        let would_block = matches!(
+                            err,
+                            wayland_client::backend::WaylandError::Io(ref e)
+                                if e.kind() == std::io::ErrorKind::WouldBlock
+                        );
+                        dead |= !would_block;
+                    }
                 } else {
                     drop(guard);
+                    dead |= wl_events.intersects(PollFlags::HUP | PollFlags::ERR);
                 }
                 if !fds[1].revents().is_empty() {
                     drain_eventfd(&self.wake_fd);
                     self.session.state.events.push_back(HostEvent::Wakeup);
                 }
             }
-            let _ = self.queue.dispatch_pending(&mut self.session.state);
+            dead |= self.queue.dispatch_pending(&mut self.session.state).is_err();
+        }
+        if dead && !self.session.quit {
+            // A dead socket polls readable forever; quit instead of spinning at 100% CPU.
+            tracing::warn!("Wayland connection lost, quitting");
+            self.session.quit = true;
+        }
+
+        let state = &mut self.session.state;
+        if let Some(ref mut r) = state.repeat {
+            let now = Instant::now();
+            if now >= r.next {
+                state.events.extend(r.events.iter().cloned());
+                r.next = now + r.interval;
+            }
         }
 
         while let Some(ev) = self.session.state.events.pop_front() {
+            if let HostEvent::Resized {
+                role,
+                width,
+                height,
+                scale,
+            } = ev
+                && let Some(win) = self.session.windows.get_mut(&role)
+            {
+                win.size = (width, height);
+                win.scale = scale;
+                win.apply_scale();
+            }
             out.push(ev);
         }
         let mut extra = self
@@ -1554,7 +2103,7 @@ impl HostEventLoopDriver for WaylandHostDriver {
     }
 }
 
-/// Pure-Rust Linux evdev keycode mapper (no `xkbcommon` C dependency).
+/// Built-in US layout, used only when `libxkbcommon` cannot be loaded.
 pub(crate) fn evdev_to_key(evdev: u32, uppercase: bool, shift: bool) -> (KeyCode, Option<String>) {
     let ch_case = |lo: char, up: char| -> (KeyCode, Option<String>) {
         let c = if uppercase { up } else { lo };
@@ -1673,5 +2222,21 @@ mod tests {
             evdev_to_key(57, false, false),
             (KeyCode::Space, Some(" ".to_string()))
         );
+    }
+
+    #[test]
+    fn read_pipe_returns_data_and_gives_up_on_a_silent_writer() {
+        let (reader, mut writer) = std::io::pipe().unwrap();
+        writer.write_all(b"file:///tmp/a\n").unwrap();
+        drop(writer);
+        assert_eq!(
+            read_pipe(reader, Duration::from_secs(1)).as_deref(),
+            Some(&b"file:///tmp/a\n"[..])
+        );
+
+        let (reader, _writer) = std::io::pipe().unwrap();
+        let started = Instant::now();
+        assert_eq!(read_pipe(reader, Duration::from_millis(50)), None);
+        assert!(started.elapsed() < Duration::from_secs(1));
     }
 }

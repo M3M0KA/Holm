@@ -330,7 +330,7 @@ fn share_targets_order_shelf_and_folder_guard() {
     assert_eq!(ctx.settings.lock().unwrap().shelf, vec![sample.to_string_lossy().into_owned()]);
     let cmds = drain_cmds(&ctx);
     assert!(cmds.contains(&SocialCommand::SettingsMutated));
-    assert!(cmds.iter().any(|c| matches!(c, SocialCommand::ShowPeek { title, .. } if title == "Added to Shelf")));
+    assert!(cmds.iter().any(|c| matches!(c, SocialCommand::ShowPeek { subtitle, .. } if subtitle == "1 item")));
 
     // Dropping a folder when send_folders == false shows peek warning
     let folder = dir.path().join("Pics");
@@ -687,7 +687,10 @@ fn share_code_secure_channel_transfer_roundtrip_and_dangerous_extension_guard() 
     let open_tag = done_cmds
         .iter()
         .find_map(|c| match c {
-            SocialCommand::ShowTask { tag, extra_label: Some(lbl), .. } if lbl == "Open" => Some(tag.clone()),
+            SocialCommand::ShowTask { tag, extra_label: Some(lbl), secondary_label, .. } if lbl == "Open" => {
+                assert_eq!(secondary_label.as_deref(), Some("Show"), "safe files also offer Show");
+                Some(tag.clone())
+            }
             _ => None,
         })
         .expect("safe .txt should offer Open button");
@@ -735,7 +738,10 @@ fn share_code_secure_channel_transfer_roundtrip_and_dangerous_extension_guard() 
     let show_tag = danger_cmds
         .iter()
         .find_map(|c| match c {
-            SocialCommand::ShowTask { tag, extra_label: Some(lbl), .. } if lbl == "Show" => Some(tag.clone()),
+            SocialCommand::ShowTask { tag, extra_label: Some(lbl), secondary_label, .. } if lbl == "Show" => {
+                assert_eq!(*secondary_label, None, "risky files offer Show only");
+                Some(tag.clone())
+            }
             _ => None,
         })
         .expect("dangerous .sh extension must offer Show instead of Open");
@@ -768,7 +774,7 @@ fn ask_600ms_cancel_guard_beam_text_and_clipboard_offers() {
         let cancel = CancelToken::new();
         let b_clone = beam.clone();
         let handle = tokio::spawn(async move {
-            b_clone.ask_async(&offer, "Alice", None, true, cancel).await
+            b_clone.ask_async(&offer, None, true, cancel).await
         });
 
         let (tag, has_wav) = loop {
@@ -1500,7 +1506,7 @@ fn beam_text_receive_success_never_writes_downloads_and_3x_failure_falls_back() 
     assert!(fb_cmds.iter().any(|c| matches!(
         c,
         SocialCommand::ShowTask { title, primary_label: Some(lbl), .. }
-        if title.contains("Received Beamed text.txt") && lbl == "Open"
+        if title.contains("Saved Beamed text.txt") && lbl == "Open"
     )));
 
     // Case 3: Async host ack mode (`clipboard_writer = None`) -> default success across ticks, fallback only after 3x report_clipboard_result(false)
@@ -1570,12 +1576,19 @@ fn stream_offer_task_routes_via_handle_task_action() {
         // Decline via BeamStreamState::handle_task_action("stream-offer:k-eve", 1)
         state.handle_task_action(&offer_tag, 1);
 
-        let hidden = loop {
-            if drain_cmds(&ctx).contains(&SocialCommand::HideTask) {
-                break true;
+        let hidden = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if drain_cmds(&ctx).iter().any(|c| {
+                    matches!(c, SocialCommand::HideTask)
+                        || matches!(c, SocialCommand::HideTaskIfTag(t) if t == &offer_tag)
+                }) {
+                    break true;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
             }
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        };
+        })
+        .await
+        .expect("stream offer decline never hid task");
         assert!(hidden);
     });
 }
@@ -1621,7 +1634,7 @@ fn send_with_code_default_profile_does_not_deadlock() {
     let cmds = drain_cmds(&ctx);
     assert!(cmds.iter().any(|c| matches!(c, SocialCommand::CopyToClipboard(s) if s.starts_with("Holm Beam code: "))));
     assert!(cmds.iter().any(|c| matches!(c, SocialCommand::ShowTask { title, .. } if title.contains("Code copied"))));
-    assert!(ctx.settings.lock().unwrap().device_id.is_some());
+    assert!(!ctx.friends.my_name().is_empty());
 }
 
 #[test]
@@ -1919,6 +1932,8 @@ async fn spawn_mock_http_inbox() -> (u16, Arc<Mutex<Vec<String>>>, tokio::task::
 }
 
 async fn spawn_mock_transit_relay() -> (u16, tokio::task::JoinHandle<()>) {
+    // The relay of these tests is on this computer.
+    holm_core::security::SecurityGuards::set_allow_loopback_for_tests(true);
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let waiting: Arc<Mutex<HashMap<String, TcpStream>>> = Arc::new(Mutex::new(HashMap::new()));
@@ -2047,8 +2062,10 @@ fn stream_controller_deferred_go_live_second_viewer_auto_stop_second_stream_and_
     }
 
     // Part B: Full lifecycle with OkScreen + FriendsService::new_with_endpoints(allow_loopback = true)
+    // The friends' inbox is our own custom server: notes only go to servers we trust.
     let settings = AppSettings {
         relay: Some(format!("127.0.0.1:{relay_port}")),
+        friends_server: Some(inbox_url.clone()),
         friends: vec![alice.clone(), bob.clone()],
         ..Default::default()
     };
@@ -2384,7 +2401,7 @@ fn phone_share_stop_emits_finish_received_and_expiry_peek() {
     assert!(fin_cmds.iter().any(|c| matches!(
         c,
         SocialCommand::ShowTask { title, primary_label: Some(lbl), auto_hide_s: Some(8.0), .. }
-        if title.contains("Received app.exe") && lbl == "Show"
+        if title.contains("Saved app.exe") && lbl == "Show"
     )));
 }
 
@@ -2442,31 +2459,32 @@ fn concurrent_incoming_offers_declined_when_busy() {
                 .unwrap()
         });
 
-        let ask1_tag = loop {
+        // Every wait is bounded: a regression fails here instead of hanging the suite.
+        let ask1_tag = tokio::time::timeout(Duration::from_secs(10), async { loop {
             if let Some(tag) = drain_cmds(&ctx).into_iter().find_map(|c| match c {
-                SocialCommand::ShowTask { tag, detail, primary_label: Some(l), .. }
-                if l == "Accept" && detail.contains("Peer1") => Some(tag),
+                SocialCommand::ShowTask { tag, title, primary_label: Some(l), .. }
+                if l == "Accept" && title.contains("Peer1") => Some(tag),
                 _ => None,
             }) {
                 break tag;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
-        };
+        } }).await.expect("Peer1's offer never asked");
 
         // Incoming #2 arrives while #1's AskAsync prompt is open -> MUST be declined cleanly
         beam.on_nearby_incoming(ch2_recv, "Peer2".to_string());
-        let sent2 = FileTransfer::send_async(&ch2_send, "Peer2", &[f2], None, &c2, false)
-            .await
+        let sent2 = tokio::time::timeout(Duration::from_secs(10), FileTransfer::send_async(&ch2_send, "Peer2", &[f2], None, &c2, false))
+            .await.expect("busy offer was never answered")
             .unwrap();
         assert!(!sent2, "concurrent incoming offer while busy must be declined immediately");
         assert!(
-            !drain_cmds(&ctx).iter().any(|c| matches!(c, SocialCommand::ShowTask { detail, .. } if detail.contains("Peer2"))),
+            !drain_cmds(&ctx).iter().any(|c| matches!(c, SocialCommand::ShowTask { title, .. } if title.contains("Peer2"))),
             "busy offer must NOT clobber Peer1's prompt"
         );
 
         // Now accept Peer1 after 600ms guard check and confirm #1 completes
         beam.on_task_action(&ask1_tag, 0);
-        assert!(send1.await.unwrap());
+        assert!(tokio::time::timeout(Duration::from_secs(10), send1).await.expect("accepted transfer never finished").unwrap());
     });
 }
 

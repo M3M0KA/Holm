@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 
 use holm_core::settings::AppSettings;
 use holm_core::system::ai_usage::{AiUsageLimit, AiUsageSnapshot, LocalAiTool};
-use holm_platform::UiDispatcher;
+use holm_platform::{IdentityPlatform, UiDispatcher};
 use holm_ui::display_list::{Brush, Color32, DisplayList, Rect};
 use holm_ui::text::{TextStyle, TextTrimming};
 use holm_ui::{
@@ -24,6 +24,7 @@ use crate::windows::notch::ai_usage::{
     LocalAiBundle, LocalAiMarkIcon, LocalAiReaderSet, format_local_tokens_summary,
     local_ai_tool_name, ordered_limit_groups,
 };
+use crate::l10n::{L10n, L10nArg};
 use crate::windows::notch::language::tr;
 use crate::windows::notch::motion::NotchMotion;
 
@@ -77,6 +78,9 @@ pub struct AiWingsController {
     pub home_dir_path: PathBuf,
     pub launcher_tex: Option<(String, TextureId)>,
     refreshing: Arc<AtomicBool>,
+    /// Kept between refreshes, so the logs are read on from where they stopped and the live
+    /// limits keep their five-minute floor. Taken out while a refresh runs.
+    reader_set: Arc<Mutex<Option<LocalAiReaderSet>>>,
 }
 
 impl AiWingsController {
@@ -261,6 +265,7 @@ impl AiWingsController {
             home_dir_path: home_dir(),
             launcher_tex: None,
             refreshing: Arc::new(AtomicBool::new(false)),
+            reader_set: Arc::new(Mutex::new(None)),
         };
         ctrl.build_ai_page(scene, look);
         ctrl
@@ -295,6 +300,12 @@ impl AiWingsController {
         self.build_ai_page(scene, look);
     }
 
+    /// A refresh finished and waits for `drain_pending`.
+    pub fn has_pending(&self) -> bool {
+        self.pending_refresh.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+            || self.pending_local_refresh.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+    }
+
     pub fn drain_pending(&mut self, scene: &mut Scene, look: &Look, settings: &AppSettings) -> bool {
         let next_bundle = self
             .pending_refresh
@@ -320,15 +331,44 @@ impl AiWingsController {
         changed
     }
 
+    /// The tools that get a ring in the closed notch, at most two: Claude, then Codex, then Cursor
+    /// once it reports a percentage (`NotchWindow.RingTools`).
+    pub fn ringed(&self) -> Vec<(LocalAiTool, &AiUsageSnapshot)> {
+        let cursor = self
+            .local_bundle
+            .items
+            .iter()
+            .find(|i| i.tool == LocalAiTool::Cursor)
+            .and_then(|i| i.snapshot.as_ref())
+            .filter(|s| s.percent.is_some());
+        [
+            (LocalAiTool::ClaudeCode, self.snapshots.claude.as_ref()),
+            (LocalAiTool::Codex, self.snapshots.codex.as_ref()),
+            (LocalAiTool::Cursor, cursor),
+        ]
+        .into_iter()
+        .filter_map(|(tool, snap)| Some((tool, snap?)))
+        .take(2)
+        .collect()
+    }
+
     pub fn sync_wing_widgets(&self, scene: &mut Scene, look: &Look, animations: bool) {
-        let (left_snap, right_snap) = match (&self.snapshots.claude, &self.snapshots.codex) {
-            (Some(c), Some(x)) => (Some(c), Some(x)),
-            (Some(c), None) => (None, Some(c)),
-            (None, Some(x)) => (None, Some(x)),
-            (None, None) => (None, None),
+        let ringed = self.ringed();
+        let left_snap = (ringed.len() > 1).then(|| ringed[0]);
+        let right_snap = ringed.last().copied();
+        let show = |ring: &UsageRing, (tool, snap): (LocalAiTool, &AiUsageSnapshot)| {
+            ring.update_limits(
+                tool,
+                snap.percent,
+                &snap.limits,
+                snap.is_stale,
+                !snap.active.is_empty(),
+                animations,
+            );
         };
-        if let Some(snap) = left_snap {
-            self.left_ring.update(snap, animations);
+        if let Some(pair) = left_snap {
+            let snap = pair.1;
+            show(&self.left_ring, pair);
             let txt = format_pct(snap.percent);
             scene.set_text(self.left_pct_node, txt);
             set_text_color(
@@ -342,8 +382,9 @@ impl AiWingsController {
             );
             scene.mark_dirty(self.left_wing_node, DirtyFlags::PAINT);
         }
-        if let Some(snap) = right_snap {
-            self.right_ring.update(snap, animations);
+        if let Some(pair) = right_snap {
+            let snap = pair.1;
+            show(&self.right_ring, pair);
             let txt = format_pct(snap.percent);
             scene.set_text(self.right_pct_node, txt);
             set_text_color(
@@ -372,11 +413,12 @@ impl AiWingsController {
         animate: bool,
         now_s: f64,
     ) -> (bool, bool, f64) {
+        let ringed = self.ringed().len();
         let ai_on = settings.ai_usage
             && settings.ai_rings
             && !mini
             && !hidden_for_fullscreen
-            && !self.snapshots.is_empty()
+            && ringed > 0
             && matches!(
                 state,
                 NotchState::Idle
@@ -387,7 +429,7 @@ impl AiWingsController {
                     | NotchState::Call
                     | NotchState::Dictation
             );
-        let left_on = ai_on && self.snapshots.claude.is_some() && self.snapshots.codex.is_some();
+        let left_on = ai_on && ringed > 1;
         let right_on = ai_on;
 
         if left_on != self.ai_left_active {
@@ -402,6 +444,12 @@ impl AiWingsController {
         let extra_w = (if left_on { AI_WING_WIDTH } else { 0.0 })
             + (if right_on { AI_WING_WIDTH } else { 0.0 });
         (left_on, right_on, extra_w)
+    }
+
+    /// A shown wing's ring circles while its agent works.
+    pub fn rings_spinning(&self) -> bool {
+        (self.ai_left_active && self.left_ring.is_spinning())
+            || (self.ai_right_active && self.right_ring.is_spinning())
     }
 
     pub fn step_rings(&self, scene: &mut Scene, now_s: f64) -> bool {
@@ -422,9 +470,11 @@ impl AiWingsController {
             || (self.ai_right_active && self.right_ring.is_spinning())
     }
 
-    pub fn schedule_timer(&self, motion: &mut MotionScheduler, enabled: bool, now_s: f64) {
+    /// Looks again in a minute, or in five while nothing was found and the page is closed
+    /// (`RefreshAiUsageAsync`).
+    pub fn schedule_timer(&self, motion: &mut MotionScheduler, enabled: bool, page_open: bool, now_s: f64) {
         let empty = self.snapshots.is_empty() && !self.local_bundle.has_any();
-        let interval = if empty { 300.0 } else { 60.0 };
+        let interval = if empty && !page_open { 300.0 } else { 60.0 };
         motion.set_timer(timers::TIMER_AI_REFRESH, interval, enabled, now_s);
     }
 
@@ -433,6 +483,7 @@ impl AiWingsController {
         &self,
         rt: &tokio::runtime::Handle,
         dispatcher: &Arc<dyn UiDispatcher>,
+        identity: &Arc<dyn IdentityPlatform>,
     ) {
         if self
             .refreshing
@@ -445,15 +496,40 @@ impl AiWingsController {
         let local_app_data = std::env::var_os("LOCALAPPDATA")
             .map(PathBuf::from)
             .unwrap_or_else(|| home.join(".local/share"));
+        let app_data = std::env::var_os("APPDATA")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home.join(".config"));
+        // Cursor's key is sealed with Windows' DPAPI for this user (no entropy); Linux needs none.
+        let dpapi: Option<Box<holm_core::system::electron_safe_storage::DpapiUnprotect>> =
+            if cfg!(windows) {
+                let identity = Arc::clone(identity);
+                Some(Box::new(move |sealed: &[u8]| identity.unprotect(sealed, &[]).ok()))
+            } else {
+                None
+            };
+        let reader_slot = Arc::clone(&self.reader_set);
         let pending = Arc::clone(&self.pending_refresh);
         let pending_local = Arc::clone(&self.pending_local_refresh);
         let refreshing = Arc::clone(&self.refreshing);
         let disp = Arc::clone(dispatcher);
 
         rt.spawn(async move {
-            let mut reader_set = LocalAiReaderSet::new(home, local_app_data);
+            let taken = reader_slot.lock().unwrap_or_else(|e| e.into_inner()).take();
+            let mut reader_set = taken
+                .unwrap_or_else(|| LocalAiReaderSet::new(home, local_app_data, app_data, dpapi));
             let now_utc = jiff::Timestamp::now();
             let local_bundle = reader_set.refresh_async(now_utc).await;
+            // Numbers only: what the agents work on, and the sign-ins, stay out of the log.
+            for (name, problem) in [
+                ("Claude", &reader_set.claude_limits.problem),
+                ("Cursor", &reader_set.cursor_limits.problem),
+                ("Copilot", &reader_set.copilot_limits.problem),
+            ] {
+                if let Some(problem) = problem {
+                    holm_core::diag::Diag::log(&format!("AI usage: {name} limits: {problem}"));
+                }
+            }
+            *reader_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(reader_set);
             let claude = local_bundle
                 .items
                 .iter()
@@ -482,16 +558,14 @@ impl AiWingsController {
         look: &Look,
         settings: &AppSettings,
     ) {
-        let Some(ref ai_id) = settings.ai else {
+        let Some(name) = crate::windows::notch::ai_launcher::ai_name(settings) else {
             scene.set_visible(self.launcher_btn_node, false);
             return;
         };
-        let trimmed = ai_id.trim().to_lowercase();
-        if trimmed.is_empty() || trimmed == "off" {
-            scene.set_visible(self.launcher_btn_node, false);
-            return;
-        }
+        let trimmed = settings.ai.as_deref().unwrap_or_default().trim().to_lowercase();
         scene.set_visible(self.launcher_btn_node, true);
+        let tip = format!("{}{name}", L10n::t("Open "));
+        scene.set_tooltip(self.launcher_btn_node, Some(&tip));
 
         if let Some(bytes) = ai_launcher_png(&trimmed) {
             let need_upload = self
@@ -550,7 +624,7 @@ impl AiWingsController {
                 return;
             }
         }
-        // Fallback glyph
+        // A chosen app: the C# app glyph instead of a mark.
         let children = scene
             .nodes
             .get(self.launcher_btn_node)
@@ -559,7 +633,9 @@ impl AiWingsController {
         for c in children {
             scene.remove_node(c);
         }
-        self.launcher_btn.set_label("");
+        self.launcher_btn
+            .set_content(NotchButtonContent::Icon('\u{E71D}', 15.0));
+        scene.mark_dirty(self.launcher_btn_node, DirtyFlags::PAINT);
     }
 
     pub fn build_ai_page(&self, scene: &mut Scene, look: &Look) {
@@ -832,7 +908,7 @@ impl AiWingsController {
                                     ..Default::default()
                                 },
                                 NodeKind::Text(Box::new(holm_ui::TextNodeData::new(
-                                    g,
+                                    L10n::t(&g),
                                     TextStyle {
                                         font_family: look.font_key().to_string(),
                                         font_size: 11.0,
@@ -857,7 +933,32 @@ impl AiWingsController {
                         col,
                         Style::default(),
                         NodeKind::Text(Box::new(holm_ui::TextNodeData::new(
-                            tr("Last reported earlier · may be outdated"),
+                            format!(
+                                "{}{} · may be outdated",
+                                tr("Last reported "),
+                                snap.reported_at.map_or("earlier".to_string(), limit_reset)
+                            ),
+                            TextStyle {
+                                font_family: look.font_key().to_string(),
+                                font_size: 10.5,
+                                color: look.faint_notch,
+                                ..TextStyle::default()
+                            },
+                        ))),
+                    );
+                }
+
+                if item.tool == LocalAiTool::Cursor && snap.limits.is_empty() {
+                    let why = if snap.label.is_empty() {
+                        tr("Live limits unavailable").to_string()
+                    } else {
+                        L10n::t(&snap.label)
+                    };
+                    scene.add_node(
+                        col,
+                        Style::default(),
+                        NodeKind::Text(Box::new(holm_ui::TextNodeData::new(
+                            why,
                             TextStyle {
                                 font_family: look.font_key().to_string(),
                                 font_size: 10.5,
@@ -966,7 +1067,10 @@ impl AiWingsController {
                             ..Default::default()
                         },
                         NodeKind::Text(Box::new(holm_ui::TextNodeData::new(
-                            format!("and {} more at work", active_count - 2),
+                            L10n::format(
+                                "and {0} more at work",
+                                &[L10nArg::Int((active_count - 2) as i64)],
+                            ),
                             TextStyle {
                                 font_family: look.font_key().to_string(),
                                 font_size: 10.5,
@@ -1058,7 +1162,7 @@ fn add_limit_bar(
             ..Default::default()
         },
         NodeKind::Text(Box::new(holm_ui::TextNodeData::new(
-            limit.name(),
+            L10n::t(&capital(&limit.name())),
             TextStyle {
                 font_family: look.font_key().to_string(),
                 font_size: 11.0,
@@ -1142,10 +1246,11 @@ fn add_limit_bar(
         );
     }
 
+    let used = L10n::format("{0:0}% used", &[L10nArg::Float(pct)]);
     let used_label = if limit.is_disabled {
-        format!("{pct:.0}% used · {}", tr("Paused"))
+        format!("{used} · {}", tr("Paused"))
     } else {
-        format!("{pct:.0}% used")
+        used
     };
     scene.add_node(
         wrap,
@@ -1169,22 +1274,40 @@ pub fn format_pct(pct: Option<f64>) -> String {
     }
 }
 
+/// Codenotch's reset wording, as C# `ResetText`: "Resets in 51 min", "Resets 18:00",
+/// "Resets Thu 09:00".
 pub fn format_reset_text(resets_at: Option<jiff::Timestamp>, now_utc: jiff::Timestamp) -> String {
     let Some(at) = resets_at else {
         return String::new();
     };
-    let rem = now_utc.duration_until(at);
-    if rem <= SignedDuration::ZERO {
-        return "resets soon".to_string();
+    let left = now_utc.duration_until(at);
+    if left <= SignedDuration::ZERO {
+        return "Resetting".to_string();
     }
-    let mins = rem.as_mins();
-    if mins < 60 {
-        format!("resets in {}m", mins.max(1))
-    } else if mins < 24 * 60 {
-        format!("resets in {}h {}m", mins / 60, mins % 60)
-    } else {
-        format!("resets in {}d", mins / (24 * 60))
+    if left < SignedDuration::from_hours(1) {
+        let mins = (left.as_secs() + 59) / 60;
+        return L10n::format("Resets in {0} min", &[L10nArg::Int(mins.max(1))]);
     }
+    let tz = jiff::tz::TimeZone::system();
+    let local = at.to_zoned(tz.clone());
+    let today = now_utc.to_zoned(tz).date() == local.date();
+    let shown = if today { local.strftime("%H:%M") } else { local.strftime("%a %H:%M") };
+    format!("{}{shown}", tr("Resets "))
+}
+
+/// When a stale reading was last reported, as C# `LimitReset`: "15 Dec 18:00".
+fn limit_reset(at: jiff::Timestamp) -> String {
+    at.to_zoned(jiff::tz::TimeZone::system())
+        .strftime("%-d %b %H:%M")
+        .to_string()
+}
+
+fn capital(text: &str) -> String {
+    let mut chars = text.chars();
+    chars
+        .next()
+        .map(|first| first.to_uppercase().chain(chars).collect())
+        .unwrap_or_default()
 }
 
 fn default_claude_dir() -> PathBuf {
@@ -1299,7 +1422,7 @@ fn upload_png_bytes(textures: &mut TextureStore, bytes: &[u8], id_hint: u64) -> 
         .ok()?
         .decode()
         .ok()?
-        .to_rgba8();
+        .into_rgba8();
     let (w, h) = img.dimensions();
     let mut premul = img.into_raw();
     for px in premul.as_chunks_mut::<4>().0 {

@@ -174,7 +174,13 @@ impl SettingKey {
             Self::Screenshots => settings.screenshots = value,
             Self::ScreenshotText => settings.screenshot_text = value,
             Self::CapsLock => settings.caps_lock = value,
-            Self::AllNotifications => settings.all_notifications = value,
+            Self::AllNotifications => {
+                settings.all_notifications = value;
+                // Once refused, the system doesn't ask again: its switch is in its settings.
+                if value && platform.notifications.access() == holm_platform::NotificationAccess::Denied {
+                    platform.notifications.open_access_settings();
+                }
+            }
             Self::TeamsPopups => settings.teams_popups = value,
             Self::SpotifyPopups => settings.spotify_popups = value,
             Self::ClosedNotchMessages => settings.closed_notch_messages = value,
@@ -240,7 +246,7 @@ pub fn build_start_page_switches() -> Vec<SettingsSwitchDef> {
             header: "Media controls",
             glyph: Some('\u{E8D6}'),
             use_ai_icon: false,
-            help: Some("Show music and video controls, artwork and track details."),
+            help: None,
             secret: None,
             action_label: None,
         },
@@ -249,7 +255,7 @@ pub fn build_start_page_switches() -> Vec<SettingsSwitchDef> {
             header: "Show Focumon",
             glyph: Some('\u{E7FC}'),
             use_ai_icon: false,
-            help: Some("Show your monster and timer in the open toolbar and the closed notch. Requires the Focumon for Holm browser extension."),
+            help: Some("Requires the Focumon browser extension."),
             secret: None,
             action_label: None,
         },
@@ -258,7 +264,7 @@ pub fn build_start_page_switches() -> Vec<SettingsSwitchDef> {
             header: "AI usage",
             glyph: None,
             use_ai_icon: true,
-            help: Some("Show Claude and Codex limits and active sessions in the notch."),
+            help: Some("Limits and recent activity for supported AI tools."),
             secret: None,
             action_label: None,
         },
@@ -303,10 +309,10 @@ fn winter_switches() -> Vec<SettingsSwitchDef> {
     }
     out.push(SettingsSwitchDef {
         key: SettingKey::WinterSidebarHat,
-        header: "Sidebar Santa hat",
+        header: "Santa hat",
         glyph: Some('\u{E734}'),
         use_ai_icon: false,
-        help: Some("Show the Santa hat on Holm's sidebar brand icon during December."),
+        help: Some("Put a red Santa hat on the Holm icon in the sidebar."),
         secret: None,
         action_label: None,
     });
@@ -343,7 +349,7 @@ pub fn build_settings_groups_with_caps(
             header: "Mute pop-outs",
             glyph: Some('\u{E74F}'),
             use_ai_icon: false,
-            help: Some("Hide message and notification pop-outs. Unread counts still appear."),
+            help: Some("Unread counts stay visible."),
             secret: None,
             action_label: None,
         },
@@ -352,7 +358,7 @@ pub fn build_settings_groups_with_caps(
             header: "Downloads",
             glyph: Some('\u{E896}'),
             use_ai_icon: false,
-            help: Some("A finished download pops out with Open and Show."),
+            help: None,
             secret: None,
             action_label: None,
         },
@@ -361,7 +367,7 @@ pub fn build_settings_groups_with_caps(
             header: "Screenshots",
             glyph: Some('\u{E722}'),
             use_ai_icon: false,
-            help: Some("A new screenshot pops out with Send and Shelf."),
+            help: None,
             secret: None,
             action_label: None,
         },
@@ -371,9 +377,9 @@ pub fn build_settings_groups_with_caps(
             glyph: Some('\u{E8D2}'),
             use_ai_icon: false,
             help: Some(if is_windows {
-                "Read the text in a screenshot with Windows' own OCR."
+                "Uses Windows OCR."
             } else {
-                "Read the text in a screenshot with tesseract, on this computer."
+                "Requires Tesseract."
             }),
             secret: None,
             action_label: None,
@@ -383,7 +389,7 @@ pub fn build_settings_groups_with_caps(
             header: "Caps Lock hint",
             glyph: Some('\u{E765}'),
             use_ai_icon: false,
-            help: Some("The notch says when Caps Lock goes on or off."),
+            help: None,
             secret: None,
             action_label: None,
         },
@@ -392,11 +398,7 @@ pub fn build_settings_groups_with_caps(
             header: "All notifications in the notch",
             glyph: Some('\u{E7E7}'),
             use_ai_icon: false,
-            help: Some(if is_windows {
-                "Every app's notification pops out at the top in the notch, not only messages. Turn on Do not disturb in Windows to keep its own banners away; they still reach Holm."
-            } else {
-                "Every app's notification pops out at the top in the notch, not only messages. Turn on Do not disturb in your desktop to keep its own banners away; they still reach Holm."
-            }),
+            help: Some("Use Do Not Disturb to hide duplicate system banners."),
             secret: None,
             action_label: None,
         },
@@ -434,7 +436,7 @@ pub fn build_settings_groups_with_caps(
             header: "Volume and media only in the notch",
             glyph: Some('\u{E995}'),
             use_ai_icon: false,
-            help: Some("Holm takes the volume and media keys and changes the volume or track itself, so Windows' own pop-up doesn't show and the notch does. Brightness keys stay with Windows."),
+            help: Some("Replaces Windows volume and media pop-ups."),
             secret: None,
             action_label: None,
         });
@@ -445,7 +447,7 @@ pub fn build_settings_groups_with_caps(
             header: "Low disk space warning",
             glyph: Some('\u{EDA2}'),
             use_ai_icon: false,
-            help: Some("One warning when the system drive runs low."),
+            help: None,
             secret: None,
             action_label: None,
         },
@@ -454,7 +456,7 @@ pub fn build_settings_groups_with_caps(
             header: "USB drives",
             glyph: Some('\u{E88E}'),
             use_ai_icon: false,
-            help: Some("USB sticks pop out with Open and Eject."),
+            help: Some("Open or eject a connected drive."),
             secret: None,
             action_label: None,
         },
@@ -463,7 +465,7 @@ pub fn build_settings_groups_with_caps(
             header: "Internet connection lost",
             glyph: Some('\u{E701}'),
             use_ai_icon: false,
-            help: Some("Says when the internet drops and when it's back."),
+            help: None,
             secret: None,
             action_label: None,
         },
@@ -476,7 +478,7 @@ pub fn build_settings_groups_with_caps(
             header: "Set up weather using approximate location",
             glyph: Some('\u{E81D}'),
             use_ai_icon: false,
-            help: Some("Uses Windows location once if no city is set. Coordinates are rounded and sent only to Open-Meteo for the forecast; no IP lookup."),
+            help: Some("If no city is set, sends rounded coordinates to Open-Meteo once."),
             secret: None,
             action_label: None,
         });
@@ -486,7 +488,7 @@ pub fn build_settings_groups_with_caps(
         header: "Sky colours",
         glyph: Some('\u{E790}'),
         use_ai_icon: false,
-        help: Some("With nothing playing, the open notch glows in the colours of the time of day and the weather. Off, it stays plain black."),
+        help: Some("Matches the time and weather when music is idle."),
         secret: None,
         action_label: None,
     });
@@ -497,14 +499,14 @@ pub fn build_settings_groups_with_caps(
             title: "General",
             glyph: '\u{E713}',
             color: Color32(0xFF63_6366),
-            subtitle: "How the notch looks and starts",
+            subtitle: "",
             switches: vec![
                 SettingsSwitchDef {
                     key: SettingKey::Animations,
                     header: "Animations",
                     glyph: Some('\u{E945}'),
                     use_ai_icon: false,
-                    help: Some("Smooth transitions, the moving equalizer, GIFs and the animated sky."),
+                    help: None,
                     secret: None,
                     action_label: None,
                 },
@@ -513,7 +515,7 @@ pub fn build_settings_groups_with_caps(
                     header: "Bouncy motion",
                     glyph: Some('\u{E945}'),
                     use_ai_icon: false,
-                    help: Some("The notch springs open with a little bounce. Off, it glides in without overshooting. How much it bounces: right-click the notch › Customize › Bounce."),
+                    help: Some("Adjust the bounce under Customize › Bounce."),
                     secret: None,
                     action_label: None,
                 },
@@ -522,7 +524,7 @@ pub fn build_settings_groups_with_caps(
                     header: "shi lwk jelly",
                     glyph: Some('\u{E76E}'),
                     use_ai_icon: false,
-                    help: Some("Everything wobbles like jelly. Way too much. Just for fun."),
+                    help: Some("Adds a jelly wobble."),
                     secret: Some("jelly"),
                     action_label: None,
                 },
@@ -531,7 +533,7 @@ pub fn build_settings_groups_with_caps(
                     header: "Verity",
                     glyph: Some('\u{E76E}'),
                     use_ai_icon: false,
-                    help: Some("Verity lives in your notch, at the top of the open notch. Click her to pet her, drag to throw her, right-click to feed her. She dances to music, sleeps at night and gets hungry without treats."),
+                    help: Some("Click to pet, drag to throw, right-click to feed."),
                     secret: None,
                     action_label: None,
                 },
@@ -540,7 +542,7 @@ pub fn build_settings_groups_with_caps(
                     header: "Verity in the closed notch",
                     glyph: Some('\u{E76E}'),
                     use_ai_icon: false,
-                    help: Some("Verity also sits small beside the closed notch, while it rests or plays music."),
+                    help: None,
                     secret: None,
                     action_label: None,
                 },
@@ -549,7 +551,7 @@ pub fn build_settings_groups_with_caps(
                     header: "Equalizer follows the music",
                     glyph: Some('\u{E8D6}'),
                     use_ai_icon: false,
-                    help: Some("The equalizer bars move with the music that plays. Only the loudness is read, nothing is recorded."),
+                    help: Some("Reads volume without recording audio."),
                     secret: None,
                     action_label: None,
                 },
@@ -567,7 +569,7 @@ pub fn build_settings_groups_with_caps(
                     header: "Drag notch position",
                     glyph: Some('\u{E7C2}'),
                     use_ai_icon: false,
-                    help: Some("Drag the notch by its top edge to move it left or right. Its position is remembered, even with dragging off."),
+                    help: Some("Drag the top edge left or right."),
                     secret: None,
                     action_label: Some("Reset Position"),
                 },
@@ -576,7 +578,7 @@ pub fn build_settings_groups_with_caps(
                     header: "Minimize when idle",
                     glyph: Some('\u{E921}'),
                     use_ai_icon: false,
-                    help: Some("The notch shrinks to a small pill while nothing is going on."),
+                    help: None,
                     secret: None,
                     action_label: None,
                 },
@@ -585,7 +587,7 @@ pub fn build_settings_groups_with_caps(
                     header: "AI usage rings",
                     glyph: None,
                     use_ai_icon: true,
-                    help: Some("A ring at each end of the closed notch shows the usage at a glance. Hover a ring to open the AI page. Requires AI usage under Settings › Start page."),
+                    help: Some("Requires AI usage on the Start page."),
                     secret: None,
                     action_label: None,
                 },
@@ -598,11 +600,7 @@ pub fn build_settings_groups_with_caps(
                     },
                     glyph: Some('\u{E7E8}'),
                     use_ai_icon: false,
-                    help: Some(if is_windows {
-                        "Holm starts when you sign in to Windows."
-                    } else {
-                        "Holm starts when you sign in."
-                    }),
+                    help: None,
                     secret: None,
                     action_label: None,
                 },
@@ -611,7 +609,7 @@ pub fn build_settings_groups_with_caps(
                     header: "Keyboard shortcut opens and closes the notch",
                     glyph: Some('\u{E765}'),
                     use_ai_icon: false,
-                    help: Some("Press {shortcut} anywhere to open or close the notch. Reserves {shortcut} across all apps."),
+                    help: Some("Press {0} anywhere to open or close the notch. Reserves {0} across all apps."),
                     secret: None,
                     action_label: Some("Change…"),
                 },
@@ -620,7 +618,7 @@ pub fn build_settings_groups_with_caps(
                     header: "Hide the notch",
                     glyph: Some('\u{E8F8}'),
                     use_ai_icon: false,
-                    help: Some("Hides the notch and its pop-outs until you press {shortcut}."),
+                    help: Some("Hides the notch and its pop-outs until you press {0}."),
                     secret: None,
                     action_label: None,
                 },
@@ -629,7 +627,7 @@ pub fn build_settings_groups_with_caps(
                     header: "Minimize over browser tabs",
                     glyph: Some('\u{E774}'),
                     use_ai_icon: false,
-                    help: Some("While a maximized browser is in front on the notch's screen, the notch shrinks to a small pill so the tabs under it can be clicked. Hover over or click the pill to open Holm. Off by default."),
+                    help: Some("Keeps tabs clickable in maximized browsers."),
                     secret: None,
                     action_label: None,
                 },
@@ -640,7 +638,7 @@ pub fn build_settings_groups_with_caps(
             title: "Winter",
             glyph: '\u{E708}',
             color: Color32(0xFF5A_C8FA),
-            subtitle: "Seasonal snow, lights and festive touches in December and New Year",
+            subtitle: "Choose winter effects for any design.",
             switches: winter_switches(),
         },
         SettingsGroupDef {
@@ -648,7 +646,7 @@ pub fn build_settings_groups_with_caps(
             title: "Pop-outs",
             glyph: '\u{EA8F}',
             color: Color32(0xFFFF_9F0A),
-            subtitle: "What pops out of the notch when it happens",
+            subtitle: "",
             switches: popouts,
         },
         SettingsGroupDef {
@@ -656,14 +654,14 @@ pub fn build_settings_groups_with_caps(
             title: "Calls and privacy",
             glyph: '\u{E72E}',
             color: Color32(0xFF34_C759),
-            subtitle: "Calls, the microphone and camera, and your clipboard",
+            subtitle: "",
             switches: vec![
                 SettingsSwitchDef {
                     key: SettingKey::Calls,
                     header: "Calls",
                     glyph: Some('\u{E717}'),
                     use_ai_icon: false,
-                    help: Some("Shows a call with its time and a mute button."),
+                    help: Some("Shows call duration and a mute button."),
                     secret: None,
                     action_label: None,
                 },
@@ -672,7 +670,7 @@ pub fn build_settings_groups_with_caps(
                     header: "Pause music during calls",
                     glyph: Some('\u{E769}'),
                     use_ai_icon: false,
-                    help: Some("Music pauses when a call starts and plays on after."),
+                    help: Some("Resumes playback after the call."),
                     secret: None,
                     action_label: None,
                 },
@@ -681,7 +679,7 @@ pub fn build_settings_groups_with_caps(
                     header: "Microphone and camera dot",
                     glyph: Some('\u{E720}'),
                     use_ai_icon: false,
-                    help: Some("A dot beside the notch while an app uses the microphone or camera."),
+                    help: Some("Lights up while either sensor is in use."),
                     secret: None,
                     action_label: None,
                 },
@@ -690,11 +688,7 @@ pub fn build_settings_groups_with_caps(
                     header: "Dictation with Handy",
                     glyph: Some('\u{E720}'),
                     use_ai_icon: false,
-                    help: Some(if is_windows {
-                        "Dictate with Handy, free and offline: the notch shows when it listens, and Handy's own overlay stays out of sight. Holm finds Handy or offers to install it."
-                    } else {
-                        "Dictate with Handy, free and offline: the notch shows when it listens. Holm finds Handy or offers to install it."
-                    }),
+                    help: Some("Shows when Handy listens. Works offline."),
                     secret: None,
                     action_label: None,
                 },
@@ -703,7 +697,7 @@ pub fn build_settings_groups_with_caps(
                     header: "VPN indicator",
                     glyph: Some('\u{E72E}'),
                     use_ai_icon: false,
-                    help: Some("A small lock while a VPN is connected."),
+                    help: None,
                     secret: None,
                     action_label: None,
                 },
@@ -712,7 +706,7 @@ pub fn build_settings_groups_with_caps(
                     header: "Record clipboard history",
                     glyph: Some('\u{E77F}'),
                     use_ai_icon: false,
-                    help: Some("Keep up to 20 copied texts and pictures for this session. Turning this off clears the history."),
+                    help: Some("Stores 20 recent items. Switching off clears them."),
                     secret: None,
                     action_label: None,
                 },
@@ -721,7 +715,7 @@ pub fn build_settings_groups_with_caps(
                     header: "Clear copied passwords after 30 s",
                     glyph: Some('\u{E8D7}'),
                     use_ai_icon: false,
-                    help: Some("Copied passwords leave the clipboard after 30 seconds. Copied texts stay in memory; copied pictures wait in your temp folder until the list is cleared or Holm restarts. Passwords marked private by password managers are never read."),
+                    help: Some("Private clipboard entries are skipped. Pictures stay in temp storage until cleared or Holm restarts."),
                     secret: None,
                     action_label: None,
                 },
@@ -741,14 +735,14 @@ pub fn build_settings_groups_with_caps(
             title: "Beam",
             glyph: '\u{E724}',
             color: Color32(0xFF0A_84FF),
-            subtitle: "Sending files to friends, people nearby and your phone",
+            subtitle: "Share with friends, nearby devices or your phone.",
             switches: vec![
                 SettingsSwitchDef {
                     key: SettingKey::Beam,
                     header: "Beam (drop files on the notch)",
                     glyph: Some('\u{E724}'),
                     use_ai_icon: false,
-                    help: Some("Drop files on the notch to send them. Also needed for friends and chat. Holm looks at copied text for friend and file codes; nothing of it is kept or sent."),
+                    help: Some("Enables friends and chat. Checks the clipboard for codes only, without saving or sending its contents."),
                     secret: None,
                     action_label: None,
                 },
@@ -757,7 +751,7 @@ pub fn build_settings_groups_with_caps(
                     header: "Beam in the tool bar",
                     glyph: Some('\u{E724}'),
                     use_ai_icon: false,
-                    help: Some("A Beam button in the open notch's tool bar: drag files in to send them, or receive from your phone or with a code. Also under Settings › Start page."),
+                    help: None,
                     secret: None,
                     action_label: None,
                 },
@@ -766,7 +760,7 @@ pub fn build_settings_groups_with_caps(
                     header: "Send folders as ZIP",
                     glyph: Some('\u{E8B7}'),
                     use_ai_icon: false,
-                    help: Some("Folders are packed as a ZIP before they're sent."),
+                    help: None,
                     secret: None,
                     action_label: None,
                 },
@@ -775,7 +769,7 @@ pub fn build_settings_groups_with_caps(
                     header: "Send later when a friend is offline",
                     glyph: Some('\u{E823}'),
                     use_ai_icon: false,
-                    help: Some("Files for an offline friend wait and go once they're back."),
+                    help: None,
                     secret: None,
                     action_label: None,
                 },
@@ -786,14 +780,14 @@ pub fn build_settings_groups_with_caps(
             title: "Friends",
             glyph: '\u{E716}',
             color: Color32(0xFFFF_375F),
-            subtitle: "Chat and what your friends see",
+            subtitle: "",
             switches: vec![
                 SettingsSwitchDef {
                     key: SettingKey::ShareActivity,
                     header: "Share my activity",
                     glyph: Some('\u{E716}'),
                     use_ai_icon: false,
-                    help: Some("Friends see what you're doing: the song, a call, the game you play, a timer. Only friends, sealed like every note."),
+                    help: Some("Shares music, games, calls and timers with friends."),
                     secret: None,
                     action_label: None,
                 },
@@ -802,7 +796,7 @@ pub fn build_settings_groups_with_caps(
                     header: "Chat pop-outs",
                     glyph: Some('\u{E8BD}'),
                     use_ai_icon: false,
-                    help: Some("A friend's message pops out of the notch with Reply. It's in Chat either way."),
+                    help: None,
                     secret: None,
                     action_label: None,
                 },
@@ -811,7 +805,7 @@ pub fn build_settings_groups_with_caps(
                     header: "Waves from friends",
                     glyph: Some('\u{E716}'),
                     use_ai_icon: false,
-                    help: Some("Show a pop-out when a friend waves at you."),
+                    help: None,
                     secret: None,
                     action_label: None,
                 },
@@ -820,7 +814,7 @@ pub fn build_settings_groups_with_caps(
                     header: "Achievement pop-outs",
                     glyph: Some('\u{E734}'),
                     use_ai_icon: false,
-                    help: Some("A trophy pops out of the notch when you unlock an achievement."),
+                    help: None,
                     secret: None,
                     action_label: None,
                 },
@@ -831,7 +825,7 @@ pub fn build_settings_groups_with_caps(
             title: "Weather",
             glyph: '\u{E706}',
             color: Color32(0xFF32_ADE6),
-            subtitle: "The weather in the notch",
+            subtitle: "",
             switches: weather,
         },
     ]
@@ -1225,10 +1219,11 @@ pub fn build_group_page(
             n.handlers.transparent_to_hit = true;
         }
         if let Some(help) = sw.help {
-            let formatted_help = if help.contains("{shortcut}") {
+            // The catalog's template, so the shortcut help is translated too (C# `L10n.Format`).
+            let formatted_help = if help.contains("{0}") {
                 let sc = crate::windows::notch::hot_key::HotKeyController::shortcut(settings)
                     .to_string();
-                help.replace("{shortcut}", &sc)
+                crate::l10n::L10n::format_str(help, &[&sc])
             } else {
                 help.to_string()
             };

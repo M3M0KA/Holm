@@ -33,7 +33,9 @@ pub const BAR_SECONDS: [f64; 4] = [0.42, 0.55, 0.37, 0.49];
 pub const BAR_FLOOR: f64 = 0.22;
 
 pub const TIMER_EQ_INTERVAL_S: f64 = 0.040;
-pub const TIMER_SLEEP: u64 = 13;
+/// Own range (201+) for the notch tools' timers: 13 was `TIMER_HUB_GIF_40MS`, which the hub
+/// switches off every frame, so the sleep timer never fired.
+pub const TIMER_SLEEP: u64 = 201;
 
 pub const PLAY_SVG: &str = "M3,1 L16,9 L3,17 Z";
 pub const PAUSE_SVG: &str = "M3,1 L7,1 L7,17 L3,17 Z M11,1 L15,1 L15,17 L11,17 Z";
@@ -166,6 +168,7 @@ pub struct MediaEqController {
     pub compact_focumon_fallback: NodeId,
     pub compact_focumon_fallback_text: NodeId,
     pub compact_focumon_time: NodeId,
+    pub compact_focumon_candle: NodeId,
     pub compact_timer_text: NodeId,
     pub eq_panel: NodeId,
     pub eq_bars: [NodeId; 4],
@@ -203,6 +206,7 @@ pub struct MediaEqController {
     pub sleep_btn_node: NodeId,
     pub sleep_btn: NotchButton,
     pub sleep_text: NodeId,
+    sleep_rest_ink: Color32,
 
     pending_seek: Arc<Mutex<Option<f64>>>,
     pending_cmd: Arc<Mutex<Option<MediaCommand>>>,
@@ -482,6 +486,7 @@ impl MediaEqController {
                 },
             ))),
         );
+        let compact_focumon_candle = super::home::add_candle(scene, compact_focumon, look, 6.0);
         let compact_focumon_time = scene.add_node(
             compact_focumon,
             Style::default(),
@@ -1077,6 +1082,7 @@ impl MediaEqController {
             compact_focumon_fallback,
             compact_focumon_fallback_text,
             compact_focumon_time,
+            compact_focumon_candle,
             compact_timer_text,
             eq_panel,
             eq_bars,
@@ -1110,6 +1116,7 @@ impl MediaEqController {
             sleep_btn_node,
             sleep_btn,
             sleep_text,
+            sleep_rest_ink: look.faint_notch,
             pending_seek,
             pending_cmd,
             sleep_clicked,
@@ -1163,6 +1170,11 @@ impl MediaEqController {
 
     /// Processes any queued `MediaService::on_changed` update on the UI thread,
     /// uploading `MediaBitmap` textures and evicting superseded ones.
+    /// A player update waits for `drain_pending_media`.
+    pub fn has_pending_media(&self) -> bool {
+        self.pending_media.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+    }
+
     pub fn drain_pending_media(
         &mut self,
         scene: &mut Scene,
@@ -1221,11 +1233,20 @@ impl MediaEqController {
         {
             textures.remove(old_bg);
         }
+        // A bitmap's id is new for each decoded picture: the same id is the same picture, already
+        // uploaded, and a position or play/pause update needn't copy it again.
+        let fresh = |id: TextureId, shown: Option<TextureId>, textures: &TextureStore| {
+            shown != Some(id) || textures.get(id).is_none()
+        };
         if let Some(ref i) = info {
-            if let Some(ref art) = i.art {
+            if let Some(ref art) = i.art
+                && fresh(art.texture_id, self.art_texture, textures)
+            {
                 art.upload_to(textures);
             }
-            if let Some(ref bg) = i.backdrop {
+            if let Some(ref bg) = i.backdrop
+                && fresh(bg.texture_id, self.backdrop_texture, textures)
+            {
                 bg.upload_to(textures);
             }
         }
@@ -1290,8 +1311,9 @@ impl MediaEqController {
         );
         scene.set_text(self.artist_text, info.artist.clone());
         scene.set_visible(self.artist_text, !info.artist.is_empty());
-        scene.set_text(self.app_text, info.app.clone());
-        scene.set_visible(self.app_text, !info.app.is_empty());
+        let source = album_and_app(&info.album, &info.app);
+        scene.set_visible(self.app_text, !source.is_empty());
+        scene.set_text(self.app_text, source);
 
         // Play/Pause vector path
         let path_svg = if info.is_playing { PAUSE_SVG } else { PLAY_SVG };
@@ -1413,34 +1435,33 @@ impl MediaEqController {
         state: NotchState,
         has_timer: bool,
         motion_running: bool,
+        hidden: bool,
         now_s: f64,
     ) {
-        let run = state == NotchState::Media
-            && !has_timer
-            && settings.animations
-            && !motion_running;
+        let wanted = state == NotchState::Media && !has_timer && settings.animations && !hidden;
+        let run = wanted && !motion_running;
+
+        // The meter keeps listening while the notch moves (the bars only rest meanwhile):
+        // stopping and restarting it on every hover cost more than the frames it saved.
+        let meter = wanted && settings.reactive_equalizer;
+        if meter != self.eq_reactive {
+            self.eq_reactive = meter;
+            if meter {
+                audio.start_meter();
+            } else {
+                audio.stop_meter();
+            }
+        }
 
         if run == self.eq_running {
-            if run && self.eq_reactive != settings.reactive_equalizer {
-                self.eq_reactive = settings.reactive_equalizer;
-                if self.eq_reactive {
-                    audio.start_meter();
-                } else {
-                    audio.stop_meter();
-                }
-            }
             return;
         }
 
+        // No continuous frames: each TIMER_EQ_40MS tick marks the bars it moves (25 Hz, as C#).
         self.eq_running = run;
-        motion.continuous.eq_running = run;
 
         if !run {
             motion.set_timer_enabled(crate::state::timers::TIMER_EQ_40MS, false, now_s);
-            if self.eq_reactive {
-                audio.stop_meter();
-                self.eq_reactive = false;
-            }
             self.eq_shown = BAR_REST;
             for (i, &bar) in self.eq_bars.iter().enumerate() {
                 if let Some(n) = scene.nodes.get_mut(bar) {
@@ -1449,10 +1470,6 @@ impl MediaEqController {
                 }
             }
         } else {
-            self.eq_reactive = settings.reactive_equalizer;
-            if self.eq_reactive {
-                audio.start_meter();
-            }
             self.eq_started_s = now_s;
             self.eq_last_s = now_s;
             motion.set_timer(
@@ -1564,12 +1581,20 @@ impl MediaEqController {
         if !enabled {
             return;
         }
-        if self.sleep_timer.running() {
-            let left = self.sleep_timer.remaining(now_utc);
-            scene.set_text(self.sleep_text, SleepTimer::short(left));
+        let running = self.sleep_timer.running();
+        // As C#: a faint moon at rest, an orange one while it counts down.
+        self.sleep_btn
+            .set_ink(if running { TIMER_ORANGE } else { self.sleep_rest_ink });
+        scene.mark_dirty(self.sleep_btn_node, holm_ui::DirtyFlags::PAINT);
+        if running {
+            let left = SleepTimer::short(self.sleep_timer.remaining(now_utc));
+            let tip = crate::l10n::L10n::format_str("Pauses the music in {0}", &[&left]);
+            scene.set_text(self.sleep_text, left);
             scene.set_visible(self.sleep_text, true);
+            scene.set_tooltip(self.sleep_btn_node, Some(&tip));
         } else {
             scene.set_visible(self.sleep_text, false);
+            scene.set_tooltip(self.sleep_btn_node, Some("Sleep timer"));
         }
     }
 
@@ -1639,5 +1664,27 @@ pub fn format_media_time(d: SignedDuration) -> String {
         format!("{}:{:02}:{:02}", secs / 3600, (secs / 60) % 60, secs % 60)
     } else {
         format!("{}:{:02}", secs / 60, secs % 60)
+    }
+}
+
+/// The line under the artist: "Album · App", or whichever of the two is known (`Views.cs`).
+pub fn album_and_app(album: &str, app: &str) -> String {
+    match (album.is_empty(), app.is_empty()) {
+        (false, false) => format!("{album} · {app}"),
+        (false, true) => album.to_string(),
+        _ => app.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::album_and_app;
+
+    #[test]
+    fn the_album_comes_before_the_app() {
+        assert_eq!(album_and_app("Blue", "Spotify"), "Blue · Spotify");
+        assert_eq!(album_and_app("Blue", ""), "Blue");
+        assert_eq!(album_and_app("", "Spotify"), "Spotify");
+        assert_eq!(album_and_app("", ""), "");
     }
 }

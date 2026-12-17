@@ -150,8 +150,9 @@ impl HostSession for NoMenuHeadlessSession {
         &mut self,
         parent: Option<SurfaceRole>,
         options: &holm_app::host::FilePickerOptions,
-    ) -> Vec<PathBuf> {
-        self.inner.open_files(parent, options)
+        request: u64,
+    ) {
+        self.inner.open_files(parent, options, request)
     }
     fn quit(&mut self) {
         self.inner.quit()
@@ -852,13 +853,13 @@ fn group7_ai_wings_one_vs_two_providers_and_open_from_ai_ring() {
         assert!(notch.ai_wings.ai_right_active);
     }
 
-    // Clicking AI launcher opens expanded notch directly to ActiveTool::Ai
+    // The AI launcher opens the chosen AI (C# `OpenAi`), not the usage page
     {
         let notch = registry.notch.as_mut().unwrap();
         notch.ai_wings.launcher_clicked.store(true, Ordering::SeqCst);
     }
     registry.step_frame_with_session(Some(ev_loop.session_mut()), t + 0.05);
-    assert_eq!(registry.state.active_tool, ActiveTool::Ai);
+    assert_ne!(registry.state.active_tool, ActiveTool::Ai);
 }
 
 // ---------------------------------------------------------------------------
@@ -875,20 +876,22 @@ fn group8_verity_inbox_privacy_downloads_countdown_and_system_alerts() {
         ..Default::default()
     };
 
-    // Inbox baseline retention + muted filtering + 256-entry FIFO read cap
+    // Inbox: no pop-out for what was there before, muted messengers, other apps never counted
     let mut inbox = Inbox::new();
     inbox.reset();
+    let start = Timestamp::now();
+    inbox.start_watching(start);
     let baseline = NotificationSnapshot {
         toasts: Some(vec![SystemNotification {
             id: 100,
             app_id: Some("slack".to_string()),
             app_name: Some("Slack".to_string()),
             lines: vec!["Old".to_string(), "Baseline".to_string()],
-            time: Timestamp::now(),
+            time: start - jiff::SignedDuration::from_secs(60),
         }]),
         ..Default::default()
     };
-    let arrived_baseline = inbox.apply(&baseline, true, &settings.muted_apps, true);
+    let arrived_baseline = inbox.apply(&baseline, true, &settings.muted_apps);
     assert!(!arrived_baseline);
 
     let incoming = NotificationSnapshot {
@@ -910,10 +913,11 @@ fn group8_verity_inbox_privacy_downloads_countdown_and_system_alerts() {
         ]),
         ..Default::default()
     };
-    let arrived_next = inbox.apply(&incoming, true, &settings.muted_apps, true);
+    let arrived_next = inbox.apply(&incoming, true, &settings.muted_apps);
     assert!(arrived_next);
-    assert_eq!(inbox.items().len(), 1);
-    assert_eq!(inbox.items()[0].app_name, "Slack");
+    // What was there before counts as unread, without popping out; muted Discord doesn't.
+    assert_eq!(inbox.items().len(), 2);
+    assert!(inbox.items().iter().all(|i| i.app_name == "Slack"));
 
     for i in 0..300u32 {
         let snap = NotificationSnapshot {
@@ -926,10 +930,12 @@ fn group8_verity_inbox_privacy_downloads_countdown_and_system_alerts() {
             }]),
             ..Default::default()
         };
-        let _ = inbox.apply(&snap, true, &[], false);
-        inbox.mark_read(&format!("toast:{}", 1000 + i), true, &[]);
+        assert!(inbox.apply(&snap, true, &settings.muted_apps));
     }
-    assert!(inbox.unread_count() == 0);
+    // Other apps only pop out: the count is still Slack's two, until they are read.
+    assert_eq!(inbox.unread_count(), 2);
+    inbox.mark_read(None, &settings.muted_apps, None);
+    assert_eq!(inbox.unread_count(), 0);
 
     // Real NotchWindow notify + Verity + countdown + downloads + USB/Outage/Disk
     let (mut ev_loop, mut registry, _) = make_headless_registry(settings);
@@ -2093,7 +2099,7 @@ mod m5a3_remediation_regressions {
         };
 
         // Click "Customize" (last submenu before Quit/sep)
-        let items = NotchContextMenu::build_items(&settings, &mons, false, false);
+        let items = NotchContextMenu::build_items(&settings, &mons, false, false, false);
         let cust_idx = items
             .iter()
             .position(|i| matches!(i, MenuItemSpec::Submenu { label, .. } if label == "Customize"))
@@ -2794,9 +2800,13 @@ mod m5a3_remediation_regressions {
         let mut platform = PlatformServices::none();
         platform.bluetooth = Arc::clone(&bt) as Arc<dyn BluetoothPlatform>;
 
+        // A real file: the notch drops shelf items whose file is gone when it starts.
+        let shelf_dir = tempfile::tempdir().unwrap();
+        let shelf_item = shelf_dir.path().join("holm-shelf-item.txt");
+        std::fs::write(&shelf_item, "x").unwrap();
         let settings = AppSettings {
             animations: false,
-            shelf: vec!["/tmp/holm-shelf-item.txt".to_string()],
+            shelf: vec![shelf_item.to_string_lossy().into_owned()],
             all_notifications: true,
             ..Default::default()
         };
@@ -2811,8 +2821,8 @@ mod m5a3_remediation_regressions {
             let snap = NotificationSnapshot {
                 toasts: Some(vec![SystemNotification {
                     id: 77,
-                    app_id: Some("org.example.Chat".into()),
-                    app_name: Some("Chat".into()),
+                    app_id: Some("com.squirrel.slack.slack".into()),
+                    app_name: Some("Slack".into()),
                     lines: vec!["Alice".into(), "Ping".into()],
                     time: Timestamp::now(),
                 }]),
@@ -2924,13 +2934,13 @@ mod m5a3_remediation_regressions {
             "clicking Shelf remove button must remove the shelf item"
         );
 
-        // 3. Real PointerDown + PointerUp click on Notify dynamic row ("Open" button)
+        // 3. Real PointerDown + PointerUp click on a Notify message row
         let (open_btn_id, open_rect) = {
             let notch = registry.notch.as_ref().unwrap();
             let scene = registry.engine.scene(SurfaceRole::OverlayNotch).unwrap();
             let dyn_rows = notch.notify.nodes.unwrap().dynamic_rows;
-            let row_id = scene.nodes.get(dyn_rows).unwrap().children[0];
-            let btn_id = *scene.nodes.get(row_id).unwrap().children.last().unwrap();
+            // The whole row is the button: it opens the app.
+            let btn_id = scene.nodes.get(dyn_rows).unwrap().children[0];
             let r = scene.nodes.get(btn_id).unwrap().window_rect;
             assert!(r.width > 0.0 && r.height > 0.0, "notify open rect: {r:?}");
             (btn_id, r)
@@ -2969,7 +2979,7 @@ mod m5a3_remediation_regressions {
         assert_eq!(
             registry.notch.as_ref().unwrap().notify.inbox.unread_count(),
             0,
-            "clicking Notify dynamic row Open button must mark the item read"
+            "clicking a Notify message row must mark its app read"
         );
     }
 
@@ -3385,7 +3395,11 @@ mod m5a3_remediation_regressions {
                 .get(&timers::TIMER_EQ_40MS)
                 .is_some_and(|tm| !tm.enabled)
         );
-        assert!(audio.stops.load(Ordering::SeqCst) >= 1);
+        assert_eq!(
+            audio.stops.load(Ordering::SeqCst),
+            0,
+            "the meter keeps listening while the notch only moves"
+        );
 
         // Leave notch and settle back into Media, then start a countdown timer -> must pause EQ
         registry.handle_event(
@@ -3413,6 +3427,7 @@ mod m5a3_remediation_regressions {
             !registry.notch.as_ref().unwrap().media_eq.eq_running,
             "equalizer must pause when a countdown timer is active (has_timer == true)"
         );
+        assert!(audio.stops.load(Ordering::SeqCst) >= 1, "a countdown stops the meter");
     }
 
     #[test]
@@ -3451,11 +3466,22 @@ mod m5a3_remediation_regressions {
             fn set_repeat(&self, _: i32) {}
         }
 
+        // Event-driven like the real backends: the notch reads the sensors when they say so.
         struct CallTestSensors {
             activities: Mutex<Vec<SensorActivity>>,
+            changed: Mutex<Vec<Arc<dyn Fn() + Send + Sync>>>,
+        }
+        impl CallTestSensors {
+            fn set(&self, now: Vec<SensorActivity>) {
+                *self.activities.lock().unwrap() = now;
+                for cb in self.changed.lock().unwrap().iter() {
+                    cb();
+                }
+            }
         }
         impl holm_platform::SensorPlatform for CallTestSensors {
-            fn subscribe_changed(&self, _: Arc<dyn Fn() + Send + Sync>) -> Subscription {
+            fn subscribe_changed(&self, cb: Arc<dyn Fn() + Send + Sync>) -> Subscription {
+                self.changed.lock().unwrap().push(cb);
                 Subscription::empty()
             }
             fn start(&self) {}
@@ -3475,6 +3501,7 @@ mod m5a3_remediation_regressions {
         });
         let sensors = Arc::new(CallTestSensors {
             activities: Mutex::new(Vec::new()),
+            changed: Mutex::new(Vec::new()),
         });
         let mut platform = PlatformServices::none();
         platform.media = Arc::clone(&media) as Arc<dyn MediaPlatform>;
@@ -3515,12 +3542,12 @@ mod m5a3_remediation_regressions {
         registry.apply_notch_state(Some(ev_loop.session_mut()), false, t);
         assert_eq!(registry.state.notch_state, NotchState::Media);
 
-        *sensors.activities.lock().unwrap() = vec![SensorActivity {
+        sensors.set(vec![SensorActivity {
             camera: false,
             name: "Discord".into(),
             key: "discord".into(),
             since: Timestamp::now(),
-        }];
+        }]);
         registry
             .notch
             .as_mut()
@@ -3533,7 +3560,7 @@ mod m5a3_remediation_regressions {
         assert!((notch.last_resolved.height - 32.0).abs() < 1e-3);
         assert_eq!(media.pauses.load(Ordering::SeqCst), 1);
 
-        sensors.activities.lock().unwrap().clear();
+        sensors.set(Vec::new());
         registry
             .notch
             .as_mut()
@@ -3576,12 +3603,12 @@ mod m5a3_remediation_regressions {
             );
         }
         reg2.apply_notch_state(Some(ev2.session_mut()), false, t2);
-        *sensors.activities.lock().unwrap() = vec![SensorActivity {
+        sensors.set(vec![SensorActivity {
             camera: false,
             name: "Discord".into(),
             key: "discord".into(),
             since: Timestamp::now(),
-        }];
+        }]);
         // Drive via TIMER_LIVE_500MS on step_frame_with_session
         reg2.step_frame_with_session(Some(ev2.session_mut()), t2 + 0.6);
         assert_eq!(reg2.state.notch_state, NotchState::Call);
@@ -3638,7 +3665,7 @@ mod m5a3_remediation_regressions {
         reg2.apply_notch_state(Some(ev2.session_mut()), false, t2 + 0.8);
 
         // Call ends -> must NOT resume because user already resumed manually
-        sensors.activities.lock().unwrap().clear();
+        sensors.set(Vec::new());
         reg2.step_frame_with_session(Some(ev2.session_mut()), t2 + 1.4);
         assert_eq!(media.plays.load(Ordering::SeqCst), 1);
     }

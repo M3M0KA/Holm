@@ -166,7 +166,6 @@ struct TrackedSessionWrap {
     waker: HostWaker,
     monitors: Vec<ScreenMonitorInfo>,
     windows: HashMap<SurfaceRole, TrackedWindow>,
-    picked_files: Arc<Mutex<Vec<PathBuf>>>,
     clip: Arc<HeadlessClipWrap>,
     log: Arc<Mutex<SpyHostLog>>,
     quit: bool,
@@ -255,8 +254,8 @@ impl HostSession for TrackedSessionWrap {
             w.close();
         }
     }
-    fn open_files(&mut self, _: Option<SurfaceRole>, _: &FilePickerOptions) -> Vec<PathBuf> {
-        self.picked_files.lock().unwrap().clone()
+    fn open_files(&mut self, _: Option<SurfaceRole>, _: &FilePickerOptions, _: u64) {
+        // No picker here: a test that picks files sends `HostEvent::FilesPicked` itself.
     }
     fn quit(&mut self) {
         self.quit = true;
@@ -314,7 +313,6 @@ fn make_tracked_env_with_scale(
             waker,
             monitors,
             windows: HashMap::new(),
-            picked_files: Arc::clone(&picked),
             clip: Arc::new(HeadlessClipWrap::default()),
             log: Arc::clone(&log),
             quit: false,
@@ -897,9 +895,11 @@ fn hub_shell_navigation_badges_apply_reset_modals_and_close_cleanup() {
         0,
         "closing Hub must call GifPlayer::release_decoded"
     );
+    // Memory goes back after a minute's rest, not at once.
+    reg.step_frame_with_session(Some(ev_loop.session_mut()), t + 61.0);
     assert!(
         notch_plat.trimmed.load(Ordering::SeqCst) >= 1,
-        "closing Hub must call engine.trim_memory()"
+        "a minute after the Hub closed, engine.trim_memory() runs"
     );
 
     // Verify Prism ("liquid") design triggers set_rounded_window_region scaled by HiDPI scale
@@ -1367,9 +1367,11 @@ fn updates_page_state_machine_and_network_page_copy() {
         .unwrap();
     {
         let hub = reg.hub.as_mut().unwrap();
-        let net = hub.network_page.as_ref().unwrap();
+        let net = hub.network_page.as_mut().unwrap();
         let sc = reg.engine.scene_mut(SurfaceRole::HubWindow).unwrap();
         let theme = HubTheme::from_look(Look::from_settings(&reg.state.settings));
+        // Read the connection now so the hub's own (worker) read doesn't replace these rows.
+        net.refresh_network_info(sc, &theme, jiff::Timestamp::now());
         net.set_connection_rows(
             sc,
             &theme,
@@ -1576,7 +1578,7 @@ fn stream_viewer_bounded_jpeg_single_in_flight_and_fullscreen_keys() {
     assert_eq!((decoded.width, decoded.height), (16, 12));
     assert_eq!(decoded.rgba_premul.len(), 16 * 12 * 4);
 
-    // Oversized JPEG header (> MAX_STREAM_SIDE = 8192 or > DEFAULT_MAX_STREAM_PIXELS = 33_554_432)
+    // Oversized JPEG header (> MAX_STREAM_SIDE = 2560 or > DEFAULT_MAX_STREAM_PIXELS = 4_194_304)
     // Patch a real baseline JPEG's SOF0 (0xFF, 0xC0) height/width fields so the JPEG header parser
     // reads the dimensions cleanly and decode_bounded_jpeg rejects before allocating pixels.
     let patch_sof0_dims = |base: &[u8], w: u16, h: u16| -> Vec<u8> {
@@ -1593,11 +1595,11 @@ fn stream_viewer_bounded_jpeg_single_in_flight_and_fullscreen_keys() {
     };
     let bad_side_jpg = patch_sof0_dims(&valid_jpg, 9000, 10);
     let err_side = decode_bounded_jpeg(&bad_side_jpg).unwrap_err();
-    assert!(err_side.contains("8192") || err_side.contains("too large"), "unexpected err: {err_side}");
-    assert_eq!(MAX_STREAM_SIDE, 8192);
-    assert_eq!(DEFAULT_MAX_STREAM_PIXELS, 33_554_432);
+    assert!(err_side.contains("2560") || err_side.contains("too large"), "unexpected err: {err_side}");
+    assert_eq!(MAX_STREAM_SIDE, 2560);
+    assert_eq!(DEFAULT_MAX_STREAM_PIXELS, 4_194_304);
 
-    let bad_pixels_jpg = patch_sof0_dims(&valid_jpg, 6000, 6000);
+    let bad_pixels_jpg = patch_sof0_dims(&valid_jpg, 2500, 2500);
     assert!(decode_bounded_jpeg(&bad_pixels_jpg).is_err());
 
     let stop_calls = Arc::new(AtomicUsize::new(0));
@@ -2230,6 +2232,8 @@ fn host_event_closed_cleans_up_hub_and_overlays_without_close_requested() {
     // 1. Direct HostEvent::Closed(HubWindow) without prior CloseRequested
     reg.open_settings(ev_loop.session_mut(), Some("general"))
         .unwrap();
+    // The notch's start-up frame has run (it sets up the memory timer) before the hub closes.
+    reg.step_frame_with_session(Some(ev_loop.session_mut()), 0.9);
     let trim_before = notch_plat.trimmed.load(Ordering::SeqCst);
     reg.handle_event(
         ev_loop.session_mut(),
@@ -2239,6 +2243,7 @@ fn host_event_closed_cleans_up_hub_and_overlays_without_close_requested() {
     assert!(reg.hub.is_none());
     assert!(!reg.open_surfaces.contains_key(&SurfaceRole::HubWindow));
     assert!(reg.engine.scene(SurfaceRole::HubWindow).is_none());
+    reg.step_frame_with_session(Some(ev_loop.session_mut()), 62.0);
     assert!(notch_plat.trimmed.load(Ordering::SeqCst) > trim_before);
     assert_eq!(player.uploaded_frame_count(), 0);
     assert_eq!(closed_count.load(Ordering::SeqCst), 1);
@@ -2306,7 +2311,7 @@ fn minor_cleanups_me_card_start_sync_badge_cache_updates_guard_and_isolated_rend
     reg.state.settings.profile_status = Some("Shipping".to_string());
     reg.state.settings.profile_color = Some("#30D158".to_string());
     reg.hub
-        .as_ref()
+        .as_mut()
         .unwrap()
         .refresh_me_card(&mut reg.engine, &reg.state.settings);
     {
@@ -2431,6 +2436,12 @@ fn minor_cleanups_me_card_start_sync_badge_cache_updates_guard_and_isolated_rend
     );
 
     // Challenger Low 1: active OverlayNotch springs do NOT trigger redundant HubWindow renders
+    // (outside December: then snow falls in the Holm window too and redraws it, as in C#).
+    {
+        let winter = &mut reg.notch.as_mut().unwrap().winter;
+        winter.self_test_winter_now = Some(jiff::civil::date(2026, 6, 15).at(12, 0, 0, 0));
+        winter.shared_scene = Default::default();
+    }
     reg.open_settings(ev_loop.session_mut(), Some("general"))
         .unwrap();
     reg.step_frame_with_session(Some(ev_loop.session_mut()), 3.0);

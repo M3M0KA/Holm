@@ -8,6 +8,7 @@ pub mod settings;
 pub mod shortcut_window;
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::sync_channel;
 use std::sync::{Arc, Mutex};
@@ -26,8 +27,9 @@ use holm_ui::{
 };
 
 use crate::host::{
-    FileFilterSpec, FilePickerOptions, HostBackendKind, HostClipboardBridge, HostError, HostEvent,
-    HostSession, HostWaker, HostWindowSpec, LoopControl, WakeQueue, compute_wait_timeout,
+    FileFilterSpec, FilePickPurpose, FilePickerOptions, HostBackendKind, HostClipboardBridge, HostError,
+    HostEvent, HostSession, HostWaker, HostWindowSpec, LoopControl, ResizeEdge, WakeQueue,
+    compute_wait_timeout,
 };
 use crate::social::call_window::{
     CALL_WINDOW_HEIGHT, CALL_WINDOW_MIN_HEIGHT, CALL_WINDOW_MIN_WIDTH, CALL_WINDOW_WIDTH,
@@ -137,6 +139,14 @@ impl UiDispatcher for AppUiDispatcher {
 
 /// Coordinates the 6 `SurfaceRole` windows (`OverlayNotch`, `HubWindow`, `ColorPickerOverlay`,
 /// `StreamViewer`, `StreamBadge`, `CallWindow`) over `UiEngine` and `HostSession`.
+/// The picture types a profile picture may be.
+fn image_filter() -> FileFilterSpec {
+    FileFilterSpec {
+        name: "Images".to_string(),
+        extensions: ["jpg", "jpeg", "png", "bmp", "gif", "webp"].map(String::from).to_vec(),
+    }
+}
+
 pub struct WindowRegistry {
     pub engine: UiEngine,
     pub platform: PlatformServices,
@@ -175,6 +185,8 @@ pub struct WindowRegistry {
     deferred_social_commands: Vec<SocialCommand>,
     render_counts: [u64; 6],
     should_quit: bool,
+    /// What `sharing` was last told the person is doing: it hears only of a change.
+    shared_activity: Option<holm_core::sharing::friends::FriendActivity>,
 }
 
 impl WindowRegistry {
@@ -252,6 +264,7 @@ impl WindowRegistry {
             deferred_social_commands: Vec::new(),
             render_counts: [0; 6],
             should_quit: false,
+            shared_activity: None,
         }
     }
 
@@ -284,6 +297,7 @@ impl WindowRegistry {
         self.sharing = sharing;
         self.account = account;
         self.stream = stream;
+        self.shared_activity = None;
         if start_hooks && !self.selftest_mode {
             let ctx = self.app_context();
             self.sharing.start(&ctx);
@@ -328,7 +342,12 @@ impl WindowRegistry {
 
         let mut spec = HostWindowSpec::for_role(SurfaceRole::OverlayNotch, w, h);
         if let Some(mon) = session.primary_monitor() {
-            let scaled_w = (f64::from(w) * mon.scale).round() as i32;
+            // Wayland monitor bounds and layer-shell margins are logical; X11/Win32 use pixels.
+            let scaled_w = if self.backend_kind == HostBackendKind::Wayland {
+                w as i32
+            } else {
+                (f64::from(w) * mon.scale).round() as i32
+            };
             let left = NotchPlacement::left(
                 mon.bounds_px.x,
                 mon.bounds_px.x + mon.bounds_px.width,
@@ -394,7 +413,13 @@ impl WindowRegistry {
         let avail_update = self
             .notch
             .as_ref()
-            .and_then(|n| n.notify.available_update.clone());
+            .and_then(|n| {
+                n.updates
+                    .flow
+                    .available_update
+                    .clone()
+                    .or_else(|| n.notify.available_update.clone())
+            });
 
         if let Some(&existing) = self.open_surfaces.get(&SurfaceRole::HubWindow) {
             if let (Some(hub), Some(page)) = (&mut self.hub, normalized.as_deref()) {
@@ -436,6 +461,12 @@ impl WindowRegistry {
         let initial_hub_pos = spec.position;
         let native = session.create_window(spec)?;
         self.last_hub_pos = initial_hub_pos;
+        // Glass designs blur what's behind where the system can (C# SettingsWindow.cs:128).
+        if (self.state.look.prism || self.state.look.current.glass)
+            && let Some(win) = session.window_mut(SurfaceRole::HubWindow)
+        {
+            win.set_blur_behind(true);
+        }
         let scale = session
             .window(SurfaceRole::HubWindow)
             .map(|win| win.scale())
@@ -800,16 +831,26 @@ impl WindowRegistry {
                 let shape = self.state.resolve_shape();
                 (shape.height, shape.scale)
             });
-        let win_w_px = (BASE_WIDTH * mon.scale).round() as i32;
+        let is_wayland = self.backend_kind == HostBackendKind::Wayland;
+        let win_w = if is_wayland {
+            BASE_WIDTH.round() as i32
+        } else {
+            (BASE_WIDTH * mon.scale).round() as i32
+        };
         let notch_left = NotchPlacement::left(
             mon.bounds_px.x,
             mon.bounds_px.x + mon.bounds_px.width,
-            win_w_px,
+            win_w,
             self.state.settings.notch_position,
         );
-        let center_x = notch_left + win_w_px / 2;
+        let center_x = notch_left + win_w / 2;
+        let mut badge_mon = mon;
+        if is_wayland {
+            // Wayland monitor bounds and layer-shell margins are logical.
+            badge_mon.scale = 1.0;
+        }
         Some(compute_badge_position(
-            &mon,
+            &badge_mon,
             center_x,
             notch_h,
             notch_scale,
@@ -969,6 +1010,7 @@ impl WindowRegistry {
                     if let Some(ref upd) = hub.updates_page {
                         upd.detach();
                     }
+                    hub.release_textures(&mut self.engine.textures);
                 }
                 let players = self.sharing.active_gif_players();
                 let refs: Vec<&GifPlayer> = players.iter().collect();
@@ -980,6 +1022,9 @@ impl WindowRegistry {
                     .motion
                     .set_timer_enabled(timers::TIMER_HUB_TOTP_1S, false, self.last_step_s);
                 self.sharing.on_hub_closed();
+                // The chat's avatars it just retired go now, not when the hub opens again.
+                let now_ms = (self.last_step_s.max(0.0) * 1000.0).round() as u64;
+                let _ = self.sharing.tick_gifs(now_ms, &mut self.engine.textures);
             }
             SurfaceRole::ColorPickerOverlay => {
                 if let Some(cp) = self.color_picker.take() {
@@ -1021,10 +1066,12 @@ impl WindowRegistry {
         session.close_window(role);
 
         if role == SurfaceRole::HubWindow {
-            self.engine.trim_memory();
-            self.engine
-                .motion
-                .set_timer(timers::TIMER_TRIM_MEM, 5.0, true, self.last_step_s);
+            self.engine.motion.set_timer(
+                timers::TIMER_TRIM_MEM,
+                notch::feeds::MEMORY_REST_S,
+                true,
+                self.last_step_s,
+            );
             if self.stream.is_streaming() {
                 self.update_stream_exclusion_and_mask(Some(session));
             }
@@ -1046,17 +1093,25 @@ impl WindowRegistry {
     }
 
     pub fn next_wait_timeout(&self, now_s: f64) -> Option<Duration> {
-        let needs_frames = self.engine.motion.needs_animation_frames()
-            || self
-                .engine
+        // One frame per period counted from the last frame's start, not an 8 ms sleep after
+        // each frame: that made the period "draw time + 8 ms", uneven and slower than needed.
+        // Springs and tweens take 60 fps; scene controls as often as they ask (snow: 30 fps).
+        const FRAME_S: f64 = 1.0 / 60.0;
+        let period = if self.engine.motion.needs_animation_frames() {
+            Some(FRAME_S)
+        } else {
+            self.engine
                 .surfaces
                 .values()
-                .any(|s| s.scene.needs_frames());
-        if needs_frames {
-            // One frame per 1/60 s counted from the last frame's start, not an 8 ms sleep after
-            // each frame: that made the period "draw time + 8 ms", uneven and slower than needed.
-            const FRAME_S: f64 = 1.0 / 60.0;
-            let wait = (self.last_step_s + FRAME_S - now_s).clamp(0.0, FRAME_S);
+                .filter_map(|s| s.scene.frame_interval_s())
+                .reduce(f64::min)
+                .map(|i| i.max(FRAME_S))
+        };
+        if let Some(period) = period {
+            let mut wait = (self.last_step_s + period - now_s).clamp(0.0, period);
+            if let Some(deadline) = self.engine.motion.next_timer_deadline_s() {
+                wait = wait.min((deadline - now_s).max(0.0));
+            }
             return Some(std::time::Duration::from_secs_f64(wait));
         }
         compute_wait_timeout(false, self.engine.motion.next_timer_deadline_s(), now_s)
@@ -1102,6 +1157,7 @@ impl WindowRegistry {
         self.last_step_s = now_s;
 
         let fired = self.engine.motion.fire_due_timers(now_s);
+        self.engine.step_tooltips(now_s);
         for timer_id in &fired {
             match *timer_id {
                 timers::TIMER_TRIM_MEM => {
@@ -1162,9 +1218,12 @@ impl WindowRegistry {
         self.step_secondary_windows(&mut session, now_s);
         if let Some(ref mut notch) = self.notch {
             let act = notch.compute_activity(self.stream.is_streaming());
-            self.sharing.set_my_activity(act);
+            if act != self.shared_activity {
+                self.shared_activity.clone_from(&act);
+                self.sharing.set_my_activity(act);
+            }
         }
-        if let Some(sess) = session {
+        if let Some(sess) = session.as_deref_mut() {
             self.reposition_stream_badge(sess);
         }
 
@@ -1197,6 +1256,35 @@ impl WindowRegistry {
                 self.render_surface_tracked(role);
             }
         }
+        // The IME's windows follow the caret just painted (Win32; the others ignore it).
+        if let Some(sess) = session {
+            for (role, surf) in &self.engine.surfaces {
+                if let Some(win) = sess.window_mut(*role) {
+                    win.set_ime_caret(surf.scene.ime_caret);
+                }
+            }
+        }
+    }
+
+    /// The resize grip under the pointer in the hub or stream viewer, borderless windows the
+    /// window manager can't resize by itself (`SettingsWindow.AddResizeGrips`).
+    fn resize_grip(&self, role: SurfaceRole, x: f64, y: f64) -> Option<ResizeEdge> {
+        // Win32 hit-tests the same grips in `WM_NCHITTEST` (and knows when it is maximized).
+        if self.backend_kind == HostBackendKind::Win32 {
+            return None;
+        }
+        let resizable = match role {
+            SurfaceRole::HubWindow => true,
+            SurfaceRole::StreamViewer => !self.stream_viewer.as_ref().is_some_and(|sv| sv.fullscreen),
+            _ => false,
+        };
+        if !resizable {
+            return None;
+        }
+        // The size the scene was laid out at: the pointer's coordinates are in the same space.
+        let surf = self.engine.surfaces.get(&role)?;
+        let (w, h) = (surf.width, surf.height);
+        ResizeEdge::at(x, y, f64::from(w), f64::from(h), ResizeEdge::EDGE, ResizeEdge::CORNER)
     }
 
     fn step_secondary_windows(
@@ -1205,8 +1293,19 @@ impl WindowRegistry {
         now_s: f64,
     ) {
         let now_ms = (now_s.max(0.0) * 1000.0).round() as u64;
+        let notch_hidden = self.state.inputs.hidden_for_fullscreen
+            || self
+                .notch
+                .as_ref()
+                .is_some_and(|n| n.hot_key.hidden_by_choice(&self.state.settings));
+        self.sharing.set_notch_hidden(notch_hidden);
         self.sharing.on_tick(now_ms);
         self.stream.on_tick(now_s);
+        // Every frame ticks them anyway; the 1 s timer only wakes the loop while a deadline waits.
+        let social_tick = self.sharing.needs_tick() || self.stream.needs_tick();
+        self.engine
+            .motion
+            .set_timer_enabled(timers::TIMER_SOCIAL_1S, social_tick, now_s);
 
         let task_actions: Vec<(String, usize)> = {
             let mut q = self
@@ -1390,11 +1489,17 @@ impl WindowRegistry {
             let avail = self
                 .notch
                 .as_ref()
-                .and_then(|n| n.notify.available_update.clone());
+                .and_then(|n| {
+                n.updates
+                    .flow
+                    .available_update
+                    .clone()
+                    .or_else(|| n.notify.available_update.clone())
+            });
             let busy = self
                 .notch
                 .as_ref()
-                .is_some_and(|n| n.notify.is_task_active());
+                .is_some_and(|n| n.notify.is_task_active() || n.updates.flow.installing);
             let task_vis = self
                 .notch
                 .as_ref()
@@ -1416,6 +1521,19 @@ impl WindowRegistry {
         } else {
             Vec::new()
         };
+        if let (Some(hub), Some(notch)) = (self.hub.as_mut(), self.notch.as_ref()) {
+            let w = notch.winter.shared_scene;
+            let show_hat = notch.winter.show_winter_hat(&self.state.settings, notch.selftest_mode);
+            let scene = holm_ui::WinterScene {
+                flakes: w.flakes,
+                animate: w.animate,
+                snow_trim: w.snow_trim,
+                lights: w.lights,
+                sleigh: false,
+                sparkle: false,
+            };
+            hub.set_winter_appearance(&mut self.engine, scene, show_hat, now_s);
+        }
         for act in hub_actions {
             match act {
                 HubAction::Close => {
@@ -1515,8 +1633,18 @@ impl WindowRegistry {
                         if let Some(win) = sess.window_mut(SurfaceRole::HubWindow) {
                             win.set_visible(false);
                             self.hub_hidden_for_capture = true;
+                            // shortcut: blocks the UI thread like C#'s 250 ms delay so the hub is
+                            // gone from the screen before the capture; use a timer if it shows.
+                            std::thread::sleep(Duration::from_millis(200));
                         }
-                        let _ = self.trigger_color_picker(sess, false);
+                        // No picker window opened (capture failed): bring the hub back.
+                        if !matches!(self.trigger_color_picker(sess, false), Ok(Some(_)))
+                            && std::mem::take(&mut self.hub_hidden_for_capture)
+                            && let Some(win) = sess.window_mut(SurfaceRole::HubWindow)
+                        {
+                            win.set_visible(true);
+                            win.activate();
+                        }
                     }
                 }
                 HubAction::OpenQrSnip => {
@@ -1526,27 +1654,19 @@ impl WindowRegistry {
                 }
                 HubAction::PickTotpBackupFile => {
                     if let Some(sess) = session.as_deref_mut() {
-                        let files = sess.open_files(
+                        self.state.file_picks.open(
+                            sess,
                             Some(SurfaceRole::HubWindow),
                             &FilePickerOptions {
-                                title: "Import 2FA backup".to_string(),
+                                title: crate::l10n::L10n::t("Import authenticator backup (JSON or otpauth:// text)"),
                                 allow_multiple: false,
                                 filters: vec![FileFilterSpec {
-                                    name: "Authenticator backups".to_string(),
-                                    extensions: vec!["json".to_string(), "txt".to_string()],
+                                    name: crate::l10n::L10n::t("Authenticator exports"),
+                                    extensions: ["json", "txt", "uri", "2fas"].map(String::from).to_vec(),
                                 }],
                             },
+                            FilePickPurpose::TotpBackup,
                         );
-                        if let Some(path) = files.first()
-                            && let Some(ref mut hub) = self.hub
-                            && let Some(ref mut tp) = hub.totp_page
-                            && let Some(scene) = self.engine.scene_mut(SurfaceRole::HubWindow)
-                        {
-                            let unix_s = jiff::Timestamp::now().as_second();
-                            let now_ms_i64 = (now_s.max(0.0) * 1000.0).round() as i64;
-                            let _ =
-                                tp.import_from_path(scene, &hub.theme, path, unix_s, now_ms_i64);
-                        }
                     }
                 }
                 HubAction::TotpStoreChanged => {
@@ -1604,12 +1724,25 @@ impl WindowRegistry {
                         && let Some(sess) = session.as_deref_mut()
                     {
                         let target_max = !hub.maximized;
-                        let mon = sess.primary_monitor();
+                        let mut mon = sess.primary_monitor();
                         if target_max {
                             if let Some(win) = sess.window(SurfaceRole::HubWindow) {
                                 let (cur_w, cur_h) = win.logical_size();
                                 let (cur_x, cur_y) = self.last_hub_pos.unwrap_or((0, 0));
                                 hub.normal_bounds = Some((cur_x, cur_y, cur_w, cur_h));
+                                // Maximize on the screen the hub is on, not the primary one.
+                                let sc = win.scale().max(0.5);
+                                let cx = cur_x + (f64::from(cur_w) * sc / 2.0) as i32;
+                                let cy = cur_y + (f64::from(cur_h) * sc / 2.0) as i32;
+                                if let Some(m) = sess.monitors().into_iter().find(|m| {
+                                    let b = &m.bounds_px;
+                                    cx >= b.x
+                                        && cy >= b.y
+                                        && cx < b.x + b.width
+                                        && cy < b.y + b.height
+                                }) {
+                                    mon = Some(m);
+                                }
                             }
                             if let Some(m) = mon
                                 && let Some(win) = sess.window_mut(SurfaceRole::HubWindow)
@@ -1648,7 +1781,8 @@ impl WindowRegistry {
                 }
                 HubAction::PickDesignFile => {
                     if let Some(sess) = session.as_deref_mut() {
-                        let files = sess.open_files(
+                        self.state.file_picks.open(
+                            sess,
                             Some(SurfaceRole::HubWindow),
                             &FilePickerOptions {
                                 title: "Import a Holm design".to_string(),
@@ -1658,48 +1792,22 @@ impl WindowRegistry {
                                     extensions: vec!["json".to_string()],
                                 }],
                             },
+                            FilePickPurpose::Design,
                         );
-                        if let Some(path) = files.first()
-                            && let Some(ref mut hub) = self.hub
-                        {
-                            self.sharing.merge_owned_settings(&mut self.state.settings);
-                            hub.import_design_path(&mut self.engine, &mut self.state.settings, path);
-                            self.sharing.on_settings_saved(&self.state.settings);
-                            self.account.on_local_settings_change();
-                            self.account.on_settings_saved(&self.state.settings);
-                        }
                     }
                 }
                 HubAction::PickProfilePicture => {
                     if let Some(sess) = session.as_deref_mut() {
-                        let files = sess.open_files(
+                        self.state.file_picks.open(
+                            sess,
                             Some(SurfaceRole::HubWindow),
                             &FilePickerOptions {
                                 title: "Choose a profile picture".to_string(),
                                 allow_multiple: false,
-                                filters: vec![FileFilterSpec {
-                                    name: "Images".to_string(),
-                                    extensions: vec![
-                                        "jpg".to_string(),
-                                        "jpeg".to_string(),
-                                        "png".to_string(),
-                                        "bmp".to_string(),
-                                        "gif".to_string(),
-                                        "webp".to_string(),
-                                    ],
-                                }],
+                                filters: vec![image_filter()],
                             },
+                            FilePickPurpose::ProfilePicture,
                         );
-                        if let Some(path) = files.first()
-                            && let Some(ref mut hub) = self.hub
-                        {
-                            hub.set_profile_picture_path(
-                                &mut self.engine,
-                                &self.state.settings,
-                                &self.platform,
-                                path,
-                            );
-                        }
                     }
                 }
                 HubAction::RestartApp => {
@@ -1713,6 +1821,10 @@ impl WindowRegistry {
                     }
                 }
                 HubAction::AutoUpdatesToggled(_) => {
+                    if let Some(ref notch) = self.notch {
+                        let motion = &mut self.engine.motion;
+                        notch.start_update_checks(motion, &self.state.settings, now_s);
+                    }
                     self.sharing.merge_owned_settings(&mut self.state.settings);
                     self.state.settings.save();
                     self.sharing.on_settings_saved(&self.state.settings);
@@ -1721,7 +1833,14 @@ impl WindowRegistry {
                 }
                 HubAction::AvailableUpdateChanged(rel) => {
                     if let Some(ref mut notch) = self.notch {
-                        notch.notify.available_update = rel;
+                        notch.set_available_update(rel);
+                    }
+                }
+                HubAction::QuitForUpdate => {
+                    self.shutdown_services();
+                    self.should_quit = true;
+                    if let Some(sess) = session.as_deref_mut() {
+                        sess.quit();
                     }
                 }
                 HubAction::AccountSignOut => self.account.sign_out(),
@@ -1913,14 +2032,29 @@ impl WindowRegistry {
             && self.open_surfaces.contains_key(&SurfaceRole::OverlayNotch)
         {
             let (win_left_px, win_top_px) = if let Some(ref m) = mon {
-                let win_w_px = (notch.shape.window_width * mon_scale).round() as i32;
-                let left_px = NotchPlacement::left(
-                    m.bounds_px.x,
-                    m.bounds_px.x + m.bounds_px.width,
-                    win_w_px,
-                    self.state.settings.notch_position,
-                );
-                (left_px, m.bounds_px.y + self.dev_top)
+                if self.backend_kind == HostBackendKind::Wayland {
+                    // Wayland monitor bounds are logical; scale back to capture pixels.
+                    let win_w_dip = notch.shape.window_width.round() as i32;
+                    let left_dip = NotchPlacement::left(
+                        m.bounds_px.x,
+                        m.bounds_px.x + m.bounds_px.width,
+                        win_w_dip,
+                        self.state.settings.notch_position,
+                    );
+                    (
+                        (f64::from(left_dip) * mon_scale).round() as i32,
+                        (f64::from(m.bounds_px.y + self.dev_top) * mon_scale).round() as i32,
+                    )
+                } else {
+                    let win_w_px = (notch.shape.window_width * mon_scale).round() as i32;
+                    let left_px = NotchPlacement::left(
+                        m.bounds_px.x,
+                        m.bounds_px.x + m.bounds_px.width,
+                        win_w_px,
+                        self.state.settings.notch_position,
+                    );
+                    (left_px, m.bounds_px.y + self.dev_top)
+                }
             } else {
                 (0, self.dev_top)
             };
@@ -2075,6 +2209,7 @@ impl WindowRegistry {
                 } => {
                     let is_notification_tag = tag.starts_with("chat-msg:")
                         || tag.starts_with("chat-gif:")
+                        || tag.starts_with("group-chat:")
                         || tag.starts_with("wave:")
                         || tag.starts_with("add-back:")
                         || tag.starts_with("friend-req:")
@@ -2128,6 +2263,7 @@ impl WindowRegistry {
                                     (g, title.clone(), ach_name.to_string(), 5.0)
                                 } else if tag.starts_with("chat-msg:")
                                     || tag.starts_with("chat-gif:")
+                                    || tag.starts_with("group-chat:")
                                 {
                                     (
                                         Some("\u{E8BD}".to_string()),
@@ -2334,10 +2470,6 @@ impl WindowRegistry {
                 }
                 SocialCommand::RefreshHubView => {
                     self.sharing.merge_owned_settings(&mut self.state.settings);
-                    let avail_update = self
-                        .notch
-                        .as_ref()
-                        .and_then(|n| n.notify.available_update.clone());
                     if let Some(ref mut hub) = self.hub {
                         hub.refresh_me_card(&mut self.engine, &self.state.settings);
                         hub.refresh_badges(&mut self.engine, &*self.sharing);
@@ -2351,15 +2483,7 @@ impl WindowRegistry {
                                 now_s,
                             );
                         }
-                        hub.refresh_social_page_if_open(
-                            &mut self.engine,
-                            &self.state.settings,
-                            &self.platform,
-                            &mut *self.sharing,
-                            &mut *self.account,
-                            avail_update,
-                            now_s,
-                        );
+                        hub.refresh_social_page_if_open(&mut *self.sharing);
                     }
                 }
                 SocialCommand::SyncSettingsToUi(new_settings) => {
@@ -2488,42 +2612,21 @@ impl WindowRegistry {
                         } else {
                             None
                         };
-                        let filters = if tag == "profile-picture" {
-                            vec![FileFilterSpec {
-                                name: "Images".to_string(),
-                                extensions: vec![
-                                    "jpg".to_string(),
-                                    "jpeg".to_string(),
-                                    "png".to_string(),
-                                    "bmp".to_string(),
-                                    "gif".to_string(),
-                                    "webp".to_string(),
-                                ],
-                            }]
+                        let (filters, purpose) = if tag == "profile-picture" {
+                            (vec![image_filter()], FilePickPurpose::ProfilePicture)
                         } else {
-                            Vec::new()
+                            (Vec::new(), FilePickPurpose::Social(tag))
                         };
-                        let paths = sess.open_files(
+                        self.state.file_picks.open(
+                            &mut **sess,
                             parent,
                             &FilePickerOptions {
                                 title,
                                 allow_multiple: multiple,
                                 filters,
                             },
+                            purpose,
                         );
-                        if tag == "profile-picture"
-                            && let Some(path) = paths.first()
-                            && let Some(ref mut hub) = self.hub
-                        {
-                            hub.set_profile_picture_path(
-                                &mut self.engine,
-                                &self.state.settings,
-                                &self.platform,
-                                path,
-                            );
-                        } else {
-                            self.sharing.on_files_picked(&tag, paths);
-                        }
                     }
                 }
                 SocialCommand::OpenStreamViewer {
@@ -2718,12 +2821,115 @@ impl WindowRegistry {
         }
     }
 
+    /// A file picker answered: hand the files to whoever opened it (an empty list: cancelled).
+    fn finish_file_pick(&mut self, request: u64, paths: Vec<PathBuf>, now_s: f64) {
+        let Some(purpose) = self.state.file_picks.take(request) else {
+            return;
+        };
+        match purpose {
+            FilePickPurpose::Social(tag) => self.sharing.on_files_picked(&tag, paths),
+            FilePickPurpose::BeamFiles => {
+                if !paths.is_empty() {
+                    self.sharing.handle_dropped_paths(&paths);
+                }
+            }
+            FilePickPurpose::AiApp => {
+                if let Some(path) = paths.first()
+                    && let Some(ref mut notch) = self.notch
+                {
+                    notch.choose_ai_app(&mut self.engine, &mut self.state, path);
+                }
+            }
+            FilePickPurpose::TotpBackup => {
+                if let Some(path) = paths.first()
+                    && let Some(ref mut hub) = self.hub
+                    && let Some(ref mut tp) = hub.totp_page
+                    && let Some(scene) = self.engine.scene_mut(SurfaceRole::HubWindow)
+                {
+                    let unix_s = jiff::Timestamp::now().as_second();
+                    let now_ms_i64 = (now_s.max(0.0) * 1000.0).round() as i64;
+                    let _ = tp.import_from_path(scene, &hub.theme, path, unix_s, now_ms_i64);
+                }
+            }
+            FilePickPurpose::Design => {
+                if let Some(path) = paths.first()
+                    && let Some(ref mut hub) = self.hub
+                {
+                    self.sharing.merge_owned_settings(&mut self.state.settings);
+                    hub.import_design_path(&mut self.engine, &mut self.state.settings, path);
+                    self.sharing.on_settings_saved(&self.state.settings);
+                    self.account.on_local_settings_change();
+                    self.account.on_settings_saved(&self.state.settings);
+                }
+            }
+            FilePickPurpose::ProfilePicture => {
+                if let Some(path) = paths.first()
+                    && let Some(ref mut hub) = self.hub
+                {
+                    hub.set_profile_picture_path(
+                        &mut self.engine,
+                        &self.state.settings,
+                        &self.platform,
+                        path,
+                    );
+                }
+            }
+        }
+    }
+
+    /// Handles one event and steps a frame for it.
     pub fn handle_event(
         &mut self,
         session: &mut dyn HostSession,
         event: HostEvent,
         now_s: f64,
     ) -> LoopControl {
+        if self.dispatch_event(session, event, now_s) == LoopControl::Exit {
+            return LoopControl::Exit;
+        }
+        self.step_after_events(session, now_s)
+    }
+
+    /// The frame after one or more dispatched events.
+    pub fn step_after_events(&mut self, session: &mut dyn HostSession, now_s: f64) -> LoopControl {
+        self.step_frame_with_session(Some(session), now_s);
+        if self.should_quit {
+            LoopControl::Exit
+        } else {
+            LoopControl::Continue
+        }
+    }
+
+    /// Handles one event without stepping a frame: the main loop steps once per batch, so a
+    /// burst of pointer moves costs one frame, not one each.
+    pub fn dispatch_event(
+        &mut self,
+        session: &mut dyn HostSession,
+        event: HostEvent,
+        now_s: f64,
+    ) -> LoopControl {
+        if let HostEvent::PointerLeave(role) = &event {
+            self.engine.hide_tooltip(*role);
+        }
+        // The mouse's back button goes back a page in the Holm window, as Alt+Left does
+        // (`SettingsWindow`, XButton1); nothing else uses it.
+        if let HostEvent::PointerDown { role, button: holm_ui::PointerButton::Back, .. }
+        | HostEvent::PointerUp { role, button: holm_ui::PointerButton::Back, .. } = event
+        {
+            if role == SurfaceRole::HubWindow
+                && matches!(event, HostEvent::PointerDown { .. })
+                && let Some(ref mut hub) = self.hub
+            {
+                hub.on_key_down(
+                    &mut self.engine,
+                    holm_ui::KeyCode::Left,
+                    holm_ui::Modifiers::ALT,
+                    &self.state.settings,
+                    &self.platform,
+                );
+            }
+            return LoopControl::Continue;
+        }
         let handled_by_notch = match &event {
             HostEvent::Resized { role, .. }
             | HostEvent::PointerMove { role, .. }
@@ -2894,13 +3100,25 @@ impl WindowRegistry {
             }
             HostEvent::ClipboardReady => {
                 let privacy = session.clipboard().read_privacy();
-                let text_opt = session.clipboard().read_text();
-                if privacy == ClipPrivacy::Keep {
-                    if let Some(ref mut notch) = self.notch {
+                // Every change gets its own number; a password is armed only while it is still
+                // the latest (`NotchWindow.PasswordWipe.cs`). Skip (no history) isn't a password.
+                if let Some(ref mut notch) = self.notch {
+                    let seq = notch.notify.clipboard_wipe.changed();
+                    let wipe_timer = crate::windows::notch::notify_center::notify_timers::CLIP_WIPE;
+                    if privacy == ClipPrivacy::Private && self.state.settings.clear_passwords {
+                        notch.notify.clipboard_wipe.arm(seq);
+                        self.engine.motion.set_timer(wipe_timer, 30.0, true, now_s);
+                    } else {
                         notch.notify.clipboard_wipe.disarm();
+                        self.engine.motion.set_timer_enabled(wipe_timer, false, now_s);
                     }
+                }
+                let text_opt = session.clipboard().read_text();
+                // Beam learns every change, an empty one too, so it never acts on an old code.
+                let keep_text = text_opt.as_deref().filter(|_| privacy == ClipPrivacy::Keep);
+                self.sharing.on_clipboard_changed(keep_text.unwrap_or(""));
+                if privacy == ClipPrivacy::Keep {
                     if let Some(ref text) = text_opt {
-                        self.sharing.on_clipboard_changed(text);
                         if self.state.settings.clipboard_history
                             && let Some(ref mut notch) = self.notch
                             && let Some(surf) =
@@ -2914,6 +3132,18 @@ impl WindowRegistry {
                                 jiff::Timestamp::now(),
                             );
                         }
+                    } else if self.state.settings.clipboard_history
+                        && let Some(ref mut notch) = self.notch
+                        && let Some(img) = session.clipboard().read_image_bgra()
+                        && let Some(surf) = self.engine.surfaces.get_mut(&SurfaceRole::OverlayNotch)
+                    {
+                        let _ = notch.tools.record_clipboard_image(
+                            &mut surf.scene,
+                            &mut self.engine.textures,
+                            &self.state.look,
+                            &img,
+                            jiff::Timestamp::now(),
+                        );
                     }
                     let mut sess_ref: Option<&mut dyn HostSession> = Some(&mut *session);
                     if let Some(ref mut notch) = self.notch {
@@ -2928,21 +3158,6 @@ impl WindowRegistry {
                             now_s,
                         );
                     }
-                } else if self.state.settings.clear_passwords
-                    && let Some(ref mut notch) = self.notch
-                {
-                    let seq = self
-                        .platform
-                        .clipboard
-                        .owner_process()
-                        .map_or(1, |s| s.len() as u64);
-                    notch.notify.clipboard_wipe.arm(seq as u32);
-                    self.engine.motion.set_timer(
-                        crate::windows::notch::notify_center::notify_timers::CLIP_WIPE,
-                        30.0,
-                        true,
-                        now_s,
-                    );
                 }
             }
             HostEvent::PointerMove { role, x, y } | HostEvent::PointerEnter { role, x, y }
@@ -2959,6 +3174,8 @@ impl WindowRegistry {
                 self.engine.dispatch_pointer_move(role, x as f32, y as f32);
                 let cursor = if role == SurfaceRole::ColorPickerOverlay {
                     holm_ui::CursorKind::Crosshair
+                } else if let Some(edge) = self.resize_grip(role, x, y) {
+                    edge.cursor()
                 } else {
                     self.engine.resolve_cursor(role, x as f32, y as f32)
                 };
@@ -2969,7 +3186,14 @@ impl WindowRegistry {
             HostEvent::PointerDown {
                 role, x, y, button, ..
             } if role != SurfaceRole::OverlayNotch => {
-                if role == SurfaceRole::ColorPickerOverlay {
+                let grip = (button == holm_ui::PointerButton::Left)
+                    .then(|| self.resize_grip(role, x, y))
+                    .flatten();
+                if let Some(edge) = grip {
+                    if let Some(win) = session.window_mut(role) {
+                        win.begin_resize_drag(edge);
+                    }
+                } else if role == SurfaceRole::ColorPickerOverlay {
                     if let Some(ref mut cp) = self.color_picker {
                         cp.on_pointer_down(&mut self.engine, x, y, button);
                     } else if let Some(ref mut qs) = self.qr_snip {
@@ -3125,6 +3349,7 @@ impl WindowRegistry {
                     self.close_surface(session, role);
                 }
             }
+            HostEvent::FilesPicked { request, paths } => self.finish_file_pick(request, paths, now_s),
             HostEvent::TimerDue | HostEvent::Wakeup => {}
             HostEvent::Quit => {
                 self.shutdown_services();
@@ -3132,7 +3357,6 @@ impl WindowRegistry {
             }
             _ => {}
         }
-        self.step_frame_with_session(Some(session), now_s);
         if self.should_quit {
             LoopControl::Exit
         } else {

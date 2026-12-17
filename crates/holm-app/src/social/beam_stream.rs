@@ -15,10 +15,10 @@ use holm_core::diag::Diag;
 use holm_core::error_codes::ErrorCodes;
 use holm_core::settings::{AppSettings, Friend, QueuedSend};
 use holm_core::sharing::{
-    CancelToken, ChannelError, FileTransfer, FriendIdentity, FriendsCallbacks, FriendsService,
+    CancelToken, ChannelError, FileTransfer, FriendIdentity, FriendInvite, FriendsCallbacks, FriendsService,
     LanAddress, NearbyPeer, NearbyService, OwnDevice, PhoneRequest, PhoneShare,
     PhoneShareCallbacks, RelayError, RelayLink, SecureChannel, SendLater, ShareCode, ShareOffer,
-    SharingError, SharingSystem, StreamError, StreamHost, StreamProtocol, TransferError,
+    SharingError, SharingGuards, SharingSystem, StreamError, StreamHost, StreamProtocol, TransferError,
     TransferTimeouts,
 };
 use holm_core::security::SecurityGuards;
@@ -34,6 +34,7 @@ use jiff::Timestamp;
 use taffy::prelude::*;
 use tokio::sync::oneshot;
 
+use crate::l10n::L10n;
 use crate::social::system::PlatformSharingSystem;
 use crate::state::{
     AppContext, PhoneUiSnapshot, ShareTargetEntry, ShareUiSnapshot, SocialCommand,
@@ -47,12 +48,20 @@ const ASK_CANCEL_GUARD: Duration = Duration::from_millis(600);
 const PROGRESS_THROTTLE: Duration = Duration::from_millis(150);
 const PHONE_PROGRESS_THROTTLE: Duration = Duration::from_millis(200);
 const SHARE_CODE_SEND_PATIENCE: Duration = Duration::from_secs(15 * 60);
-const SHARE_CODE_RECEIVE_PATIENCE: Duration = Duration::from_secs(2 * 60);
+/// A clock, for "send later" (C# `LaterGlyph`).
+const LATER_GLYPH: &str = "\u{E823}";
+const SHARE_CODE_RECEIVE_PATIENCE: Duration = Duration::from_secs(3 * 60);
 const PHONE_LINK_LIFE: Duration = Duration::from_secs(10 * 60);
 const PHONE_FINISHED_LIFE: Duration = Duration::from_secs(15);
 const CLIPBOARD_DEBOUNCE: Duration = Duration::from_millis(150);
 const STREAM_OFFER_TIMEOUT: Duration = Duration::from_secs(45);
-const STREAM_OFFER_PRECONNECT_TIMEOUT: Duration = Duration::from_secs(55);
+/// Bounded pre-offer relay wait so silent senders can't stall resources.
+const STREAM_OFFER_PRECONNECT_TIMEOUT: Duration = Duration::from_secs(25);
+/// Cap on the pre-offer relay wait for a friend's files so a silent peer cannot keep the notch busy for minutes.
+const FRIEND_RECEIVE_PATIENCE: Duration = Duration::from_secs(25);
+/// Caps concurrent outbound relay decline tasks across files, streams and video calls.
+pub(crate) static DECLINE_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+const DECLINE_TIMEOUT: Duration = Duration::from_secs(5);
 const STREAM_FRAME_INTERVAL: Duration = Duration::from_millis(42); // <= 24 fps
 pub const MAX_STREAM_RECONNECTS: i32 = 5;
 const STREAM_QUIET_PERIOD: Duration = Duration::from_secs(5);
@@ -103,6 +112,51 @@ const SHARE_BLUE: &str = "#0A84FF";
 const TIMER_ORANGE: Color32 = Color32(0xFFFF_9F0A);
 
 static NEXT_TASK_ID: AtomicU64 = AtomicU64::new(1);
+
+/// `name · size` or `N files · size` (C# `Summary(IReadOnlyList<string>)`).
+fn paths_summary(paths: &[PathBuf]) -> String {
+    let bytes: u64 = paths.iter().filter_map(|p| fs::metadata(p).ok()).map(|m| m.len()).sum();
+    let size = PhoneShare::size_string(bytes);
+    match paths {
+        [one] => format!(
+            "{} · {size}",
+            one.file_name().map(|n| n.to_string_lossy()).unwrap_or_default()
+        ),
+        _ => format!("{} files · {size}", paths.len()),
+    }
+}
+
+/// Title and detail of the receive question (C# `AskAsync` / `Summary(ShareOffer)`).
+fn ask_texts(offer: &ShareOffer, unverified_lan: bool, copy_text: bool) -> (String, String) {
+    let who = if unverified_lan {
+        L10n::format_str("{0} (LAN)", &[&offer.sender])
+    } else {
+        offer.sender.clone()
+    };
+    if copy_text {
+        return (
+            L10n::format_str("Text from {0}", &[&who]),
+            L10n::t("Copy it to your clipboard?"),
+        );
+    }
+    let size = PhoneShare::size_string(offer.total_bytes().max(0) as u64);
+    let first = offer.files.first().map_or("", |f| f.name.as_str());
+    let detail = if offer.files.len() <= 1 {
+        format!("{first} · {size}")
+    } else {
+        let more = (offer.files.len() - 1).to_string();
+        L10n::format_str("{0} +{1} more · {2}", &[first, &more, &size])
+    };
+    (L10n::format_str("{0} wants to send you", &[&who]), detail)
+}
+
+/// C# splits "You and Ana are now friends. More…" into a title and a detail line.
+fn split_add_friend_message(message: &str) -> (String, String) {
+    match message.split_once(". ") {
+        Some((head, rest)) => (head.trim_end_matches('.').to_string(), rest.to_string()),
+        None => (message.trim_end_matches('.').to_string(), String::new()),
+    }
+}
 
 fn next_tag(prefix: &str) -> String {
     let id = NEXT_TASK_ID.fetch_add(1, Ordering::Relaxed);
@@ -210,6 +264,7 @@ struct ActiveShare {
     picking: bool,
 }
 
+#[allow(clippy::large_enum_variant)] // a friend card with its pinned safety number
 enum TaskActionEntry {
     Decision {
         shown_at: Instant,
@@ -230,6 +285,10 @@ enum TaskActionEntry {
         friend: Friend,
     },
     ClipboardCode {
+        shown_at: Instant,
+        code: String,
+    },
+    ClipboardInvite {
         shown_at: Instant,
         code: String,
     },
@@ -261,6 +320,8 @@ type ClipboardWriterFn = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 
 struct BeamInner {
     ctx: BeamStreamContext,
+    /// Notch hidden or a call ringing: incoming offers are declined (C# `OnFriendFiles`).
+    unavailable: bool,
     active_share: Option<ActiveShare>,
     share_snapshot: ShareUiSnapshot,
     phone_snapshot: PhoneUiSnapshot,
@@ -272,8 +333,14 @@ struct BeamInner {
     busy_transfer: bool,
     active_transfer_cancel: Option<CancelToken>,
     active_temp_zips: Vec<PathBuf>,
+    /// Temp files only the phone share serves; removed when it stops (C# `_phoneZips`).
+    phone_temp_zips: Vec<PathBuf>,
     last_outgoing_code: Option<String>,
     last_clipboard_code: Option<String>,
+    /// The copied friend invite code offered last (C# `_lastOfferedInvite`): asked once only.
+    last_offered_invite: Option<String>,
+    /// What the clipboard holds now, for "Receive copied code"; `None` for private or non-text.
+    clipboard_text: Option<String>,
     last_clipboard_check: Option<Instant>,
     next_send_later_check_ms: u64,
     pending_clipboard_retries: Vec<ClipboardRetry>,
@@ -304,8 +371,12 @@ impl BeamController {
                 busy_transfer: false,
                 active_transfer_cancel: None,
                 active_temp_zips: Vec::new(),
+                phone_temp_zips: Vec::new(),
+                unavailable: false,
                 last_outgoing_code: None,
                 last_clipboard_code: None,
+                last_offered_invite: None,
+                clipboard_text: None,
                 last_clipboard_check: None,
                 next_send_later_check_ms: 0,
                 pending_clipboard_retries: Vec::new(),
@@ -488,6 +559,23 @@ impl BeamController {
     pub fn has_active_share(&self) -> bool {
         let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         g.active_share.is_some() || g.share_snapshot.visible
+    }
+
+    pub fn set_unavailable(&self, unavailable: bool) {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).unavailable = unavailable;
+    }
+
+    /// Cancels the running transfer, if any (C# `_taskCts?.Cancel()`).
+    pub fn cancel_active_transfer(&self) {
+        let cancel = self
+            .inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .active_transfer_cancel
+            .clone();
+        if let Some(c) = cancel {
+            c.cancel();
+        }
     }
 
     pub fn is_busy_transfer(&self) -> bool {
@@ -739,6 +827,10 @@ impl BeamController {
     pub fn send_to_target(&self, target_id: &str) {
         let (ctx, share) = {
             let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            // One task at a time: a second would share the running one's card and cancel (C# SendTo).
+            if g.busy_transfer {
+                return;
+            }
             let Some(s) = g.active_share.take() else {
                 return;
             };
@@ -770,15 +862,12 @@ impl BeamController {
                 Shelf::add(&mut s.shelf, str_paths)
             };
             ctx.push_cmd(SocialCommand::SettingsMutated);
-            let title = if added > 0 {
-                "Added to Shelf".to_string()
-            } else {
-                "Already on Shelf".to_string()
-            };
+            let count = ctx.settings.lock().unwrap_or_else(|e| e.into_inner()).shelf.len();
+            let (title, subtitle) = shelf_peek(added, count);
             ctx.push_cmd(SocialCommand::ShowPeek {
                 glyph: Some("\u{E7B8}".to_string()),
                 title,
-                subtitle: String::new(),
+                subtitle,
                 duration_s: 2.5,
             });
             return;
@@ -955,6 +1044,11 @@ impl BeamController {
         target: String,
     ) {
         if target == "phone" {
+            let mut temp_zips = temp_zips;
+            if is_text {
+                // The beamed text's temp file goes when the phone share stops (C# BeamText.cs).
+                temp_zips.extend(paths.iter().cloned());
+            }
             self.beam_to_phone(paths, temp_zips);
         } else if target == "code" {
             self.send_with_code(paths, temp_zips, is_text);
@@ -990,16 +1084,11 @@ impl BeamController {
             return;
         };
 
-        let ((relay_host, relay_port), profile_name) = {
+        let (relay_host, relay_port) = {
             let s = ctx.settings.lock().unwrap_or_else(|e| e.into_inner());
-            let ep = Self::relay_endpoint(&s);
-            let name = s
-                .profile_name
-                .clone()
-                .filter(|n| !n.trim().is_empty());
-            (ep, name)
+            Self::relay_endpoint(&s)
         };
-        let sender_name = profile_name.unwrap_or_else(|| ctx.friends.device_id());
+        let sender_name = ctx.friends.my_name();
 
         let cancel = CancelToken::new();
         let tag = next_tag("send-code");
@@ -1045,7 +1134,7 @@ impl BeamController {
             match stream_res {
                 Ok(stream) => match SecureChannel::new(stream, &*key, true, None, true) {
                     Ok(ch) => match ctrl
-                        .run_send_on_channel(&ch, &sender_name, &paths, is_text, &tag, &cancel)
+                        .run_send_on_channel(&ch, None, &sender_name, &paths, is_text, &tag, &cancel)
                         .await
                     {
                         Ok(true) => {}
@@ -1116,16 +1205,11 @@ impl BeamController {
             return;
         };
 
-        let ((relay_host, relay_port), sender_name, send_later_on) = {
+        let ((relay_host, relay_port), send_later_on) = {
             let s = ctx.settings.lock().unwrap_or_else(|e| e.into_inner());
-            let ep = Self::relay_endpoint(&s);
-            let name = s
-                .profile_name
-                .clone()
-                .filter(|n| !n.trim().is_empty())
-                .unwrap_or_else(|| "Friend".to_string());
-            (ep, name, s.send_later)
+            (Self::relay_endpoint(&s), s.send_later)
         };
+        let sender_name = ctx.friends.my_name();
 
         let cancel = CancelToken::new();
         let tag = next_tag("send-friend");
@@ -1170,27 +1254,41 @@ impl BeamController {
 
             let (inv_res, rel_res) = tokio::join!(invite_fut, relay_fut);
             let mut sent_ok = false;
+            let mut declined = false;
+            let mut no_show = false;
             let mut transfer_err: Option<String> = None;
 
             match (inv_res, rel_res) {
                 (Ok(()), Ok(stream)) => match SecureChannel::new(stream, &*key, true, None, true) {
                     Ok(ch) => match ctrl
-                        .run_send_on_channel(&ch, &sender_name, &paths, is_text, &tag, &cancel)
+                        .run_send_on_channel(
+                            &ch,
+                            Some(&friend.name),
+                            &sender_name,
+                            &paths,
+                            is_text,
+                            &tag,
+                            &cancel,
+                        )
                         .await
                     {
-                        Ok(done) => sent_ok = done,
+                        Ok(done) => {
+                            sent_ok = done;
+                            declined = !done;
+                        }
                         Err(e) => transfer_err = Some(describe_transfer_error(&e)),
                     },
                     Err(e) => transfer_err = Some(describe_channel_error(&e)),
                 },
                 (Err(e), _) => transfer_err = Some(describe_sharing_error(&e)),
                 (Ok(()), Err(RelayError::Unreachable)) | (Ok(()), Err(RelayError::Closed)) => {
-                    transfer_err = Some(ErrorCodes::format(&ErrorCodes::partner_no_show()));
+                    no_show = true;
                 }
                 (Ok(()), Err(e)) => transfer_err = Some(describe_relay_error(&e)),
             }
 
-            if sent_ok {
+            // Delivered, or they said no: either way it leaves the queue (C# Beam.cs).
+            if sent_ok || declined {
                 if let Some(qid) = queued_id {
                     ctrl.remove_queued_send(&qid);
                 }
@@ -1204,23 +1302,22 @@ impl BeamController {
                 return;
             }
 
-            if let Some(err_detail) = transfer_err {
+            // Only a no-show waits for later; any other failure says why (C# Beam.cs).
+            if let Some(err_detail) = transfer_err.filter(|_| !no_show) {
                 Diag::log(&format!("Couldn't send to {}: {err_detail}", friend.name));
                 ctrl.clear_task_tag(&tag, false);
-                if queued_id.is_none() && !send_later_on {
-                    ctrl.show_finished_task(
-                        &next_tag("send-err"),
-                        format!("\u{E783} Couldn't send to {}", friend.name),
-                        err_detail,
-                        None,
-                        10.0,
-                    );
-                    ctrl.finish_outgoing_cleanup(&temp_zips, is_text, &paths);
-                    return;
-                }
+                ctrl.show_finished_task(
+                    &next_tag("send-err"),
+                    format!("\u{E783} {}", L10n::t("Couldn't send")),
+                    err_detail,
+                    None,
+                    10.0,
+                );
+                ctrl.finish_outgoing_cleanup(&temp_zips, is_text, &paths);
+                return;
             }
 
-            // Timeout or unreachable friend
+            // Their notch never came to the relay
             if queued_id.is_some() {
                 ctx.friends.mark_offline(&friend);
                 {
@@ -1266,8 +1363,8 @@ impl BeamController {
 
             ctrl.show_finished_task(
                 &next_tag("unreach"),
-                format!("\u{E916} Couldn't reach {}", friend.name),
-                "They appear to be offline",
+                format!("\u{E916} {}", L10n::format_str("{0} isn't available", &[&friend.name])),
+                L10n::t("They're offline or Holm is closed"),
                 None,
                 6.0,
             );
@@ -1301,15 +1398,11 @@ impl BeamController {
             return;
         };
 
-        let ((relay_host, relay_port), sender_name) = {
+        let (relay_host, relay_port) = {
             let s = ctx.settings.lock().unwrap_or_else(|e| e.into_inner());
-            (
-                Self::relay_endpoint(&s),
-                s.profile_name
-                    .clone()
-                    .unwrap_or_else(|| "My device".to_string()),
-            )
+            Self::relay_endpoint(&s)
         };
+        let sender_name = ctx.friends.my_name();
 
         let cancel = CancelToken::new();
         let tag = next_tag("send-device");
@@ -1366,22 +1459,34 @@ impl BeamController {
             re_invite_cancel.cancel();
 
             let mut ok = false;
+            let mut declined = false;
             let mut detail_err: Option<String> = None;
             if inv_res.is_ok()
                 && let Ok(stream) = rel_res
             {
                 match SecureChannel::new(stream, &*key, true, None, true) {
                     Ok(ch) => match ctrl
-                        .run_send_on_channel(&ch, &sender_name, &paths, is_text, &tag, &cancel)
+                        .run_send_on_channel(
+                            &ch,
+                            Some(&device.name),
+                            &sender_name,
+                            &paths,
+                            is_text,
+                            &tag,
+                            &cancel,
+                        )
                         .await
                     {
-                        Ok(done) => ok = done,
+                        Ok(done) => {
+                            ok = done;
+                            declined = !done;
+                        }
                         Err(e) => detail_err = Some(describe_transfer_error(&e)),
                     },
                     Err(e) => detail_err = Some(describe_channel_error(&e)),
                 }
             }
-            if !ok && !cancel.is_cancelled() {
+            if !ok && !declined && !cancel.is_cancelled() {
                 ctx.friends.ask_for_devices();
                 let reason = detail_err.unwrap_or_else(|| {
                     format!(
@@ -1396,7 +1501,7 @@ impl BeamController {
                     None,
                     10.0,
                 );
-            } else if !ok {
+            } else if !ok && !declined {
                 ctrl.clear_task_tag(&tag, true);
             }
             ctrl.finish_outgoing_cleanup(&temp_zips, is_text, &paths);
@@ -1428,13 +1533,7 @@ impl BeamController {
         is_text: bool,
     ) {
         let ctx = self.ctx();
-        let sender_name = {
-            let s = ctx.settings.lock().unwrap_or_else(|e| e.into_inner());
-            s.profile_name
-                .clone()
-                .filter(|n| !n.trim().is_empty())
-                .unwrap_or_else(|| "Holm".to_string())
-        };
+        let sender_name = ctx.friends.my_name();
 
         let cancel = CancelToken::new();
         let tag = next_tag("send-nearby");
@@ -1483,11 +1582,18 @@ impl BeamController {
                         auto_hide_s: None,
                     });
                     let send_res = ctrl
-                        .run_send_on_channel(&ch, &sender_name, &paths, is_text, &tag, &cancel)
+                        .run_send_on_channel(
+                            &ch,
+                            Some(&peer.name),
+                            &sender_name,
+                            &paths,
+                            is_text,
+                            &tag,
+                            &cancel,
+                        )
                         .await;
                     match send_res {
-                        Ok(true) => {}
-                        Ok(false) => ctrl.clear_task_tag(&tag, true),
+                        Ok(true) | Ok(false) => {}
                         Err(e) if !cancel.is_cancelled() => {
                             ctrl.show_finished_task(
                                 &next_tag("nearby-err"),
@@ -1542,9 +1648,12 @@ impl BeamController {
         });
     }
 
+    /// `peer`: the receiver's name for the "declined" card, `None` for a code send.
+    #[allow(clippy::too_many_arguments)]
     async fn run_send_on_channel(
         &self,
         channel: &SecureChannel,
+        peer: Option<&str>,
         sender_name: &str,
         paths: &[PathBuf],
         is_text: bool,
@@ -1610,13 +1719,11 @@ impl BeamController {
             }
             Ok(false) => {
                 self.clear_task_tag(tag, false);
-                self.show_finished_task(
-                    &next_tag("declined"),
-                    "Declined",
-                    "The receiver declined the transfer",
-                    None,
-                    5.0,
-                );
+                let title = match peer {
+                    Some(name) => L10n::format_str("{0} declined", &[name]),
+                    None => L10n::t("Your friend declined"),
+                };
+                self.show_finished_task(&next_tag("declined"), title, paths_summary(paths), None, 5.0);
                 Ok(false)
             }
             Err(e) => {
@@ -1644,22 +1751,39 @@ impl BeamController {
 
     // ─── Receive (ShareCode, Friend Offer, Nearby Incoming) ──────────────────
 
+    /// Receives with the code on the clipboard now, never one remembered from earlier (C# Beam.cs).
     pub fn receive_copied_code(&self) {
-        let ctx = self.ctx();
-        let last_clip = {
+        let (ctx, busy, text, own) = {
             let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            g.last_clipboard_code.clone()
+            (
+                g.ctx.clone(),
+                g.busy_transfer,
+                g.clipboard_text.clone(),
+                g.last_outgoing_code.clone(),
+            )
         };
-        if let Some(code) = last_clip {
-            self.receive_with_code(&code);
-        } else {
+        if busy {
+            return;
+        }
+        let Some((_, code)) = ShareCode::try_find(text.as_deref()) else {
             ctx.push_cmd(SocialCommand::ShowPeek {
                 glyph: Some("\u{E8D7}".to_string()),
-                title: "Copy a code first".to_string(),
-                subtitle: "Paste or copy a WN-… Beam code".to_string(),
+                title: "Copy your friend's Holm code first".to_string(),
+                subtitle: String::new(),
                 duration_s: 3.0,
             });
+            return;
+        };
+        if own.as_deref() == Some(code.as_str()) {
+            ctx.push_cmd(SocialCommand::ShowPeek {
+                glyph: Some("\u{E8D7}".to_string()),
+                title: "That's your own code – send it to a friend".to_string(),
+                subtitle: String::new(),
+                duration_s: 3.0,
+            });
+            return;
         }
+        self.receive_with_code(&code);
     }
 
     pub fn receive_with_code(&self, raw_text: &str) {
@@ -1753,28 +1877,37 @@ impl BeamController {
         relay_host: String,
         relay_port: u16,
         token: Vec<u8>,
-        key: Vec<u8>,
+        key: impl AsRef<[u8]>,
         downloads: PathBuf,
         sharing_system: Arc<PlatformSharingSystem>,
     ) {
+        let Ok(_slot) = DECLINE_SLOTS.try_acquire() else {
+            return;
+        };
         let cancel = CancelToken::new();
-        if let Ok(stream) = RelayLink::connect(&relay_host, relay_port, &token, &cancel).await
-            && let Ok(ch) = SecureChannel::new(stream, &key, false, None, true)
-        {
-            let decide: holm_core::sharing::file_transfer::DecideCallback =
-                Box::new(|_, _| Box::pin(async { false }));
-            let folder_for: holm_core::sharing::file_transfer::FolderForCallback =
-                Box::new(move |_| downloads.clone());
-            let _ = FileTransfer::receive_with_options(
-                &ch,
-                decide,
-                folder_for,
-                None,
-                sharing_system,
-                TransferTimeouts::default(),
-                &cancel,
-            )
-            .await;
+        let declining = async {
+            if let Ok(stream) = RelayLink::connect(&relay_host, relay_port, &token, &cancel).await
+                && let Ok(ch) = SecureChannel::new(stream, key.as_ref(), false, None, true)
+            {
+                let decide: holm_core::sharing::file_transfer::DecideCallback =
+                    Box::new(|_, _| Box::pin(async { false }));
+                let folder_for: holm_core::sharing::file_transfer::FolderForCallback =
+                    Box::new(move |_| downloads.clone());
+                let _ = FileTransfer::receive_with_options(
+                    &ch,
+                    decide,
+                    folder_for,
+                    None,
+                    sharing_system,
+                    TransferTimeouts::default(),
+                    &cancel,
+                )
+                .await;
+            }
+        };
+        if tokio::time::timeout(DECLINE_TIMEOUT, declining).await.is_err() {
+            cancel.cancel();
+            Diag::log("Couldn't decline: timed out");
         }
     }
 
@@ -1791,6 +1924,18 @@ impl BeamController {
         };
 
         let ctx = self.ctx();
+        if !ctx.friends.is_me(&friend)
+            && ctx
+                .friends
+                .guard()
+                .is_offer_in_cooldown(&friend.key, Timestamp::now().as_second())
+        {
+            Diag::log(&format!(
+                "Ignoring file offer from {}: in offer cooldown",
+                friend.name
+            ));
+            return;
+        }
         let (beam_on, (relay_host, relay_port)) = {
             let s = ctx.settings.lock().unwrap_or_else(|e| e.into_inner());
             (s.beam, Self::relay_endpoint(&s))
@@ -1798,7 +1943,12 @@ impl BeamController {
 
         let should_decline = {
             let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            if g.ctx.selftest_mode || !beam_on || g.busy_transfer || g.phone_session.is_some() {
+            if g.ctx.selftest_mode
+                || !beam_on
+                || g.unavailable
+                || g.busy_transfer
+                || g.phone_session.is_some()
+            {
                 true
             } else {
                 g.busy_transfer = true;
@@ -1815,7 +1965,7 @@ impl BeamController {
                         relay_host,
                         relay_port,
                         token.to_vec(),
-                        key.to_vec(),
+                        key,
                         dl,
                         sys,
                     )
@@ -1826,22 +1976,67 @@ impl BeamController {
         }
 
         let auto_accept = ctx.friends.is_me(&friend);
+        let cancel = CancelToken::new();
+        let tag = next_tag("recv-connect");
+        {
+            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            g.active_transfer_cancel = Some(cancel.clone());
+            g.tasks.insert(
+                tag.clone(),
+                TaskActionEntry::CancelTransfer {
+                    shown_at: Instant::now(),
+                    cancel: cancel.clone(),
+                },
+            );
+            Self::set_active_task_locked(&mut g, tag.clone(), None);
+        }
+        ctx.push_cmd(SocialCommand::ShowTask {
+            tag: tag.clone(),
+            title: L10n::format_str("{0} is sending you something", &[&friend.name]),
+            detail: L10n::t("Connecting…"),
+            extra_label: Some("Cancel".to_string()),
+            primary_label: None,
+            secondary_label: Some("Cancel".to_string()),
+            auto_hide_s: None,
+        });
         let ctrl = self.clone();
         let spawned = ctx.clone().spawn_async(async move {
-            let cancel = CancelToken::new();
-            if let Ok(stream) = RelayLink::connect_with_retry(
+            let link = RelayLink::connect_with_retry(
                 &relay_host,
                 relay_port,
                 &token,
-                FriendsService::SEND_PATIENCE,
+                FRIEND_RECEIVE_PATIENCE,
                 RelayLink::DEFAULT_RETRY_DELAY,
                 &cancel,
             )
-            .await
+            .await;
+            ctrl.clear_task_tag(&tag, false);
+            if link.is_err() {
+                if cancel.is_cancelled() {
+                    ctrl.ctx().push_cmd(SocialCommand::HideTaskIfTag(tag.clone()));
+                } else {
+                    ctrl.show_finished_task(
+                        &next_tag("recv-gone"),
+                        L10n::format_str("{0} is gone", &[&friend.name]),
+                        L10n::t("They cancelled or went offline"),
+                        None,
+                        5.0,
+                    );
+                }
+            }
+            if let Ok(stream) = link
                 && let Ok(ch) = SecureChannel::new(stream, &*key, false, None, true)
             {
-                ctrl.receive_on_channel_with_options(&ch, &friend.name, auto_accept, &cancel)
-                    .await;
+                // Same-account PCs accept non-dangerous files automatically.
+                if ctrl
+                    .receive_on_channel_with_options(&ch, &friend.name, true, auto_accept, &cancel)
+                    .await
+                {
+                    ctrl.ctx()
+                        .friends
+                        .guard()
+                        .record_offer_declined(&friend.key, Timestamp::now().as_second());
+                }
             }
             let mut g = ctrl.inner.lock().unwrap_or_else(|e| e.into_inner());
             g.busy_transfer = false;
@@ -1861,17 +2056,8 @@ impl BeamController {
             let s = ctx.settings.lock().unwrap_or_else(|e| e.into_inner());
             s.beam
         };
-        let should_decline = {
-            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            if g.ctx.selftest_mode || !beam_on || g.busy_transfer || g.phone_session.is_some() {
-                true
-            } else {
-                g.busy_transfer = true;
-                false
-            }
-        };
-
-        if should_decline {
+        // Only a valid offer takes the notch (C# OnNearbyIncoming): busy is claimed then.
+        if ctx.selftest_mode || !beam_on {
             if !ctx.selftest_mode {
                 let dl = ctx.platform.shell.downloads_folder();
                 let sys = ctx.sharing_system.clone();
@@ -1896,17 +2082,19 @@ impl BeamController {
             return;
         }
 
-        let spawned = ctx.clone().spawn_async(async move {
+        ctx.clone().spawn_async(async move {
             let cancel = CancelToken::new();
-            ctrl.receive_on_channel(&channel, &peer_name, &cancel).await;
-            let mut g = ctrl.inner.lock().unwrap_or_else(|e| e.into_inner());
-            g.busy_transfer = false;
-            g.active_transfer_cancel = None;
+            let declined = ctrl.receive_lan_offer(&channel, &peer_name, &cancel).await;
+            if declined {
+                // `peer_name` is the address the connection came from.
+                ctrl.ctx().nearby.record_declined_text(&peer_name);
+            }
         });
-        if !spawned {
-            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            g.busy_transfer = false;
-        }
+    }
+
+    /// A LAN connection: claims the busy slot once its offer arrives, and says no when busy.
+    async fn receive_lan_offer(&self, channel: &SecureChannel, peer_label: &str, cancel: &CancelToken) -> bool {
+        self.receive_inner(channel, peer_label, false, false, true, cancel).await
     }
 
     pub async fn receive_on_channel(
@@ -1915,18 +2103,38 @@ impl BeamController {
         peer_label: &str,
         cancel: &CancelToken,
     ) {
-        self.receive_on_channel_with_options(channel, peer_label, false, cancel)
+        self.receive_on_channel_with_options(channel, peer_label, false, false, cancel)
             .await;
     }
 
+    /// Returns true when the offer was turned down here (asked and not accepted).
+    /// `known_sender`: `peer_label` is our stored name for the peer (friend or own PC), shown
+    /// instead of the name the sender put in the offer.
     pub async fn receive_on_channel_with_options(
         &self,
         channel: &SecureChannel,
         peer_label: &str,
+        known_sender: bool,
         auto_accept: bool,
         cancel: &CancelToken,
-    ) {
+    ) -> bool {
+        self.receive_inner(channel, peer_label, known_sender, auto_accept, false, cancel)
+            .await
+    }
+
+    async fn receive_inner(
+        &self,
+        channel: &SecureChannel,
+        peer_label: &str,
+        known_sender: bool,
+        auto_accept: bool,
+        claim_on_offer: bool,
+        cancel: &CancelToken,
+    ) -> bool {
         let ctx = self.ctx();
+        // Set once an offer was read; failures before that (a stray connection) stay quiet.
+        let offer_seen = Arc::new(AtomicBool::new(false));
+        let offer_seen_set = Arc::clone(&offer_seen);
         let sas = if !channel.is_authenticated() {
             channel.verification_code().map(str::to_string)
         } else {
@@ -1943,23 +2151,44 @@ impl BeamController {
         let ctrl_ask = self.clone();
         let peer_owned = peer_label.to_string();
         let sas_clone = sas.clone();
-        let decide: holm_core::sharing::file_transfer::DecideCallback = if auto_accept {
-            Box::new(|_, _| Box::pin(async { true }))
-        } else {
-            Box::new(move |offer, decision_cancel| {
+        // The name shown after the transfer: ours for a known peer, else the offer's.
+        let sender_name = Arc::new(Mutex::new(peer_label.to_string()));
+        let sender_name_set = Arc::clone(&sender_name);
+        let decide: holm_core::sharing::file_transfer::DecideCallback =
+            Box::new(move |mut offer, decision_cancel| {
                 Box::pin(async move {
+                    if claim_on_offer {
+                        let mut g = ctrl_ask.inner.lock().unwrap_or_else(|e| e.into_inner());
+                        let beam_on = g.ctx.settings.lock().unwrap_or_else(|e| e.into_inner()).beam;
+                        if !beam_on || g.unavailable || g.busy_transfer || g.phone_session.is_some() {
+                            return false;
+                        }
+                        g.busy_transfer = true;
+                    }
+                    offer_seen_set.store(true, Ordering::Release);
+                    if known_sender || offer.sender.trim().is_empty() {
+                        offer.sender = peer_owned.clone();
+                    }
+                    *sender_name_set.lock().unwrap_or_else(|e| e.into_inner()) =
+                        offer.sender.clone();
+                    let require_prompt = !auto_accept
+                        || (!offer.is_text
+                            && offer.files.iter().any(|f| {
+                                SharingGuards::is_dangerous_or_extensionless_file(Some(&f.name))
+                            }));
+                    if !require_prompt {
+                        return true;
+                    }
                     ctrl_ask
                         .ask_async(
                             &offer,
-                            &peer_owned,
                             sas_clone.as_deref(),
                             beam_text_enabled,
                             decision_cancel,
                         )
                         .await
                 })
-            })
-        };
+            });
 
         let folder_for: holm_core::sharing::file_transfer::FolderForCallback =
             Box::new(move |offer| {
@@ -2013,7 +2242,16 @@ impl BeamController {
         .await;
 
         self.clear_task_tag(&prog_tag, false);
+        let offer_seen = offer_seen.load(Ordering::Acquire);
+        if claim_on_offer && offer_seen {
+            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            g.busy_transfer = false;
+            g.active_transfer_cancel = None;
+        }
+        let peer_label = sender_name.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let peer_label = peer_label.as_str();
 
+        let declined = offer_seen && matches!(res, Ok(None));
         match res {
             Ok(Some(saved)) if !saved.is_empty() => {
                 if saved.len() == 1
@@ -2021,13 +2259,15 @@ impl BeamController {
                     && SendLater::is_holms_own(&saved[0], &ctx.beam_temp_dir())
                 {
                     self.take_beamed_text(&saved[0], peer_label);
-                    return;
+                    return false;
                 }
                 self.finish_received(&saved, peer_label);
             }
-            Ok(Some(_)) | Ok(None) => {
+            // Turned down unasked (busy): the running task keeps its card.
+            Ok(Some(_)) | Ok(None) if offer_seen => {
                 ctx.push_cmd(SocialCommand::HideTask);
             }
+            Ok(_) => {}
             Err(TransferError::SenderCancelled) => {
                 self.show_finished_task(
                     &next_tag("sender-cancel"),
@@ -2040,49 +2280,42 @@ impl BeamController {
             Err(TransferError::Cancelled) => {
                 ctx.push_cmd(SocialCommand::HideTask);
             }
+            Err(e) if !offer_seen => {
+                Diag::log(&format!("Incoming dropped before offer: {e}"));
+                ctx.push_cmd(SocialCommand::HideTaskIfTag(prog_tag.clone()));
+            }
             Err(e) => {
                 let msg = describe_transfer_error(&e);
                 Diag::log(&format!("Couldn't receive: {msg}: {e}"));
-                ctx.push_cmd(SocialCommand::HideTask);
+                // Long enough to read (or photograph) the code (C# Beam.cs Fail).
+                self.show_finished_task(
+                    &next_tag("recv-err"),
+                    L10n::t("Couldn't receive"),
+                    msg,
+                    None,
+                    10.0,
+                );
             }
         }
+        declined
     }
 
     /// Prompts user via `ShowTask` + `PlayIncomingFileWav` with 60s timeout and 600ms cancel guard.
     pub async fn ask_async(
         &self,
         offer: &ShareOffer,
-        peer_label: &str,
         sas: Option<&str>,
         beam_text_enabled: bool,
         cancel: CancelToken,
     ) -> bool {
         let ctx = self.ctx();
-        let sender = if offer.sender.trim().is_empty() {
-            peer_label.to_string()
-        } else {
-            offer.sender.clone()
-        };
         let is_copy_text = offer.is_text && beam_text_enabled;
         let accept_label = if is_copy_text { "Copy" } else { "Accept" };
-
-        let mut detail = if offer.is_text {
-            format!("{sender} wants to beam you text")
-        } else if offer.files.len() == 1 {
-            format!(
-                "{sender} wants to send {}",
-                offer.files[0].name
-            )
-        } else {
-            format!(
-                "{sender} wants to send {} files",
-                offer.files.len()
-            )
-        };
+        let (title, mut detail) = ask_texts(offer, sas.is_some(), is_copy_text);
         if let Some(code) = sas
             && !code.is_empty()
         {
-            detail = format!("Code {code} · {detail}");
+            detail = L10n::format_str("Code {0} · {1}", &[code, &detail]);
         }
 
         let tag = next_tag("ask");
@@ -2102,11 +2335,7 @@ impl BeamController {
         ctx.push_cmd(SocialCommand::PlayIncomingFileWav);
         ctx.push_cmd(SocialCommand::ShowTask {
             tag: tag.clone(),
-            title: if is_copy_text {
-                "Incoming text".to_string()
-            } else {
-                "Incoming files".to_string()
-            },
+            title,
             detail,
             extra_label: Some(accept_label.to_string()),
             primary_label: Some(accept_label.to_string()),
@@ -2139,8 +2368,12 @@ impl BeamController {
             .first()
             .and_then(|p| p.file_name())
             .and_then(|n| n.to_str());
-        let dangerous = SecurityGuards::is_dangerous_open_extension(first_name);
-        let btn_label = if dangerous { "Show" } else { "Open" };
+        let dangerous = saved
+            .first()
+            .is_none_or(|first| SharingGuards::is_dangerous_received_file(first.to_str()));
+        // Safe files offer Open and Show, risky ones only Show (C# `FinishReceivedAsync`).
+        let primary = if dangerous { "Show" } else { "Open" };
+        let secondary = (!dangerous).then_some("Show");
 
         let tag = next_tag("done-recv");
         {
@@ -2151,22 +2384,23 @@ impl BeamController {
                     paths: saved.to_vec(),
                 },
             );
+            Self::set_active_task_locked(&mut g, tag.clone(), Some(8.0));
         }
+        let name = first_name.unwrap_or("file");
         let title = if saved.len() == 1 {
-            format!(
-                "\u{E73E} Received {}",
-                first_name.unwrap_or("file")
-            )
+            L10n::format_str("Saved {0}", &[name])
         } else {
-            format!("\u{E73E} Received {} files", saved.len())
+            L10n::format_str("Saved {0} +{1} more", &[name, &(saved.len() - 1).to_string()])
         };
-        self.show_finished_task(
-            &tag,
-            title,
-            format!("From {sender}"),
-            Some(btn_label),
-            8.0,
-        );
+        self.ctx().push_cmd(SocialCommand::ShowTask {
+            tag,
+            title: format!("\u{E73E} {title}"),
+            detail: L10n::format_str("From {0} · in Downloads", &[sender]),
+            extra_label: Some(primary.to_string()),
+            primary_label: Some(primary.to_string()),
+            secondary_label: secondary.map(str::to_string),
+            auto_hide_s: Some(8.0),
+        });
     }
 
     fn show_finished_task(
@@ -2196,12 +2430,15 @@ impl BeamController {
     // ─── Task Actions (with 600ms Cancel Guard & Dangerous Ext Guard) ────────
 
     pub fn on_task_action(&self, tag: &str, action_index: usize) {
+        #[allow(clippy::large_enum_variant)] // a friend card with its pinned safety number
         enum ActionWork {
             None,
             OpenOrReveal(Vec<PathBuf>),
+            Reveal(Vec<PathBuf>),
             CancelSendLater(String),
             AddClipboardFriend(Friend),
             ReceiveClipboardCode(String),
+            AddClipboardInvite(String),
         }
 
         let work = {
@@ -2245,7 +2482,11 @@ impl BeamController {
                         g.active_task_tag = None;
                         g.task_auto_hide_ms = None;
                     }
-                    ActionWork::OpenOrReveal(paths)
+                    if action_index == 1 {
+                        ActionWork::Reveal(paths)
+                    } else {
+                        ActionWork::OpenOrReveal(paths)
+                    }
                 }
                 TaskActionEntry::CancelSendLater { id } => {
                     if g.active_task_tag.as_deref() == Some(tag) {
@@ -2302,6 +2543,25 @@ impl BeamController {
                         ActionWork::ReceiveClipboardCode(code)
                     }
                 }
+                TaskActionEntry::ClipboardInvite { shown_at, code } => {
+                    if action_index == 1 && shown_at.elapsed() < ASK_CANCEL_GUARD {
+                        g.tasks.insert(
+                            tag.to_string(),
+                            TaskActionEntry::ClipboardInvite { shown_at, code },
+                        );
+                        return;
+                    }
+                    if g.active_task_tag.as_deref() == Some(tag) {
+                        g.active_task_tag = None;
+                        g.task_auto_hide_ms = None;
+                    }
+                    g.ctx.push_cmd(SocialCommand::HideTask);
+                    if action_index == 1 {
+                        ActionWork::None
+                    } else {
+                        ActionWork::AddClipboardInvite(code)
+                    }
+                }
             }
         };
 
@@ -2311,12 +2571,17 @@ impl BeamController {
             ActionWork::OpenOrReveal(paths) => {
                 ctx.push_cmd(SocialCommand::HideTask);
                 if let Some(first) = paths.first() {
-                    let fname = first.file_name().and_then(|n| n.to_str());
-                    if SecurityGuards::is_dangerous_open_extension(fname) {
+                    if SharingGuards::is_dangerous_received_file(first.to_str()) {
                         ctx.platform.shell.reveal(first);
                     } else {
                         ctx.platform.shell.open(first);
                     }
+                }
+            }
+            ActionWork::Reveal(paths) => {
+                ctx.push_cmd(SocialCommand::HideTask);
+                if let Some(first) = paths.first() {
+                    ctx.platform.shell.reveal(first);
                 }
             }
             ActionWork::CancelSendLater(id) => {
@@ -2332,7 +2597,54 @@ impl BeamController {
             ActionWork::ReceiveClipboardCode(code) => {
                 self.receive_with_code(&code);
             }
+            ActionWork::AddClipboardInvite(code) => self.add_copied_invite(code),
         }
+    }
+
+    /// C# `AddCopiedInviteAsync`: "Adding your friend…" with Cancel, then the outcome.
+    fn add_copied_invite(&self, code: String) {
+        let ctx = self.ctx();
+        let tag = next_tag("clip-invite");
+        let cancel = CancelToken::new();
+        {
+            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            g.tasks.insert(
+                tag.clone(),
+                TaskActionEntry::CancelTransfer {
+                    shown_at: Instant::now(),
+                    cancel: cancel.clone(),
+                },
+            );
+            Self::set_active_task_locked(&mut g, tag.clone(), None);
+        }
+        ctx.push_cmd(SocialCommand::ShowTask {
+            tag: tag.clone(),
+            title: "Adding your friend…".to_string(),
+            detail: "Looking up the invite".to_string(),
+            extra_label: Some("Cancel".to_string()),
+            primary_label: None,
+            secondary_label: Some("Cancel".to_string()),
+            auto_hide_s: None,
+        });
+        let ctrl = self.clone();
+        ctx.clone().spawn_async(async move {
+            let (ok, message) = crate::social::hub_pages::AddFriendPageController::add_friend_by_invite_async(
+                &ctx.friends,
+                &code,
+                &cancel,
+            )
+            .await;
+            ctx.push_cmd(SocialCommand::RefreshHubView);
+            if cancel.is_cancelled() {
+                return;
+            }
+            let (title, detail) = if ok {
+                split_add_friend_message(&message)
+            } else {
+                ("Couldn't add the friend".to_string(), message)
+            };
+            ctrl.show_finished_task(&tag, title, detail, None, 6.0);
+        });
     }
 
     // ─── BeamText ────────────────────────────────────────────────────────────
@@ -2399,7 +2711,9 @@ impl BeamController {
         let _ = fs::remove_file(path);
 
         let downloads = ctx.platform.shell.downloads_folder();
-        let fallback_path = FileTransfer::unique_path(&downloads, "Beamed text.txt");
+        // No free name: an empty path has no parent, so nothing is written if the clipboard fails too.
+        let fallback_path =
+            FileTransfer::unique_path(&downloads, "Beamed text.txt").unwrap_or_default();
         let writer = {
             let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             g.clipboard_writer.clone()
@@ -2460,8 +2774,9 @@ impl BeamController {
                     .file_name()
                     .and_then(|n| n.to_str())
                     .unwrap_or("file.zip");
-                let dst = FileTransfer::unique_path(&later_dir, name);
-                if fs::rename(p, &dst).is_ok() || fs::copy(p, &dst).is_ok() {
+                if let Ok(dst) = FileTransfer::unique_path(&later_dir, name)
+                    && (fs::rename(p, &dst).is_ok() || fs::copy(p, &dst).is_ok())
+                {
                     let _ = fs::remove_file(p);
                     stored_paths.push(dst.to_string_lossy().into_owned());
                     continue;
@@ -2742,7 +3057,7 @@ impl BeamController {
                 Ok(share) => {
                     {
                         let mut g = ctrl.inner.lock().unwrap_or_else(|e| e.into_inner());
-                        g.active_temp_zips.extend(temp_zips.iter().cloned());
+                        g.phone_temp_zips.extend(temp_zips.iter().cloned());
                     }
                     ctrl.install_phone_session(Arc::new(share), false);
                 }
@@ -2997,7 +3312,7 @@ impl BeamController {
             let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             let session = g.phone_session.take();
             g.phone_snapshot = PhoneUiSnapshot::default();
-            let zips = std::mem::take(&mut g.active_temp_zips);
+            let zips = std::mem::take(&mut g.phone_temp_zips);
             (g.ctx.clone(), session, zips)
         };
         if !temp_zips.is_empty() {
@@ -3041,11 +3356,14 @@ impl BeamController {
     }
 
     pub fn on_clipboard_changed_with_privacy(&self, text: &str, privacy: ClipPrivacy) {
-        if privacy != ClipPrivacy::Keep {
-            return;
-        }
         let trimmed = text.trim();
-        if trimmed.is_empty() {
+        {
+            // A Beam code is short; a huge or private clipboard is never kept.
+            let keep = privacy == ClipPrivacy::Keep && !trimmed.is_empty() && trimmed.len() <= 4096;
+            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            g.clipboard_text = keep.then(|| trimmed.to_string());
+        }
+        if privacy != ClipPrivacy::Keep || trimmed.is_empty() {
             return;
         }
 
@@ -3074,6 +3392,36 @@ impl BeamController {
             (g.ctx.clone(), true)
         };
         if !should_check {
+            return;
+        }
+
+        // 0. A friend invite code, say copied from a chat (C# `OfferCopiedInvite`)
+        if let Some(code) = FriendInvite::find_in_message(Some(trimmed)) {
+            let ours = ctx.friends.invites().iter().any(|i| i.code == code);
+            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if ours || g.last_offered_invite.as_deref() == Some(code.as_str()) {
+                return; // ours, or asked already
+            }
+            g.last_offered_invite = Some(code.clone());
+            let tag = next_tag("clip-invite");
+            g.tasks.insert(
+                tag.clone(),
+                TaskActionEntry::ClipboardInvite {
+                    shown_at: Instant::now(),
+                    code,
+                },
+            );
+            Self::set_active_task_locked(&mut g, tag.clone(), Some(20.0));
+            drop(g);
+            ctx.push_cmd(SocialCommand::ShowTask {
+                tag,
+                title: "Holm invite code copied".to_string(),
+                detail: "Add the friend who sent it?".to_string(),
+                extra_label: Some("Add".to_string()),
+                primary_label: Some("Add".to_string()),
+                secondary_label: Some("Not now".to_string()),
+                auto_hide_s: Some(20.0),
+            });
             return;
         }
 
@@ -3143,6 +3491,14 @@ impl BeamController {
     }
 
     // ─── Periodic 1s Tick (Phone timers, SendLater retries, Task auto-hide) ──
+
+    /// A deadline `on_tick` checks is pending: phone-share expiry, task auto-hide, clipboard retry.
+    pub fn needs_tick(&self) -> bool {
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.phone_session.is_some()
+            || g.task_auto_hide_ms.is_some()
+            || !g.pending_clipboard_retries.is_empty()
+    }
 
     pub fn on_tick(&self, now_ms: u64) {
         // 1. PhoneShare expiry checks + auto-hide task + clipboard retries
@@ -3258,6 +3614,7 @@ impl BeamController {
 
         // 2. Resolve friends & online/due states outside ctx.settings.lock().
         let mut expired_ids = Vec::new();
+        let mut expired_peeks = Vec::new();
         let mut asked_ids = Vec::new();
         let mut noted_ids = Vec::new();
         let mut pending_tells: Vec<(Friend, bool)> = Vec::new();
@@ -3267,6 +3624,11 @@ impl BeamController {
             let maybe_friend = ctx.friends.find(&item.friend_key);
             if maybe_friend.is_none() || SendLater::expired(item, now) {
                 expired_ids.push(item.id.clone());
+                expired_peeks.push(if maybe_friend.is_none() {
+                    L10n::format_str("Not sent: {0} is no longer a friend", &[&item.friend_name])
+                } else {
+                    L10n::format_str("Couldn't reach {0} within a week", &[&item.friend_name])
+                });
                 continue;
             }
             if !send_later_on {
@@ -3344,6 +3706,14 @@ impl BeamController {
         if dirty {
             ctx.push_cmd(SocialCommand::SettingsMutated);
         }
+        for title in expired_peeks {
+            ctx.push_cmd(SocialCommand::ShowPeek {
+                glyph: Some(LATER_GLYPH.to_string()),
+                title,
+                subtitle: String::new(),
+                duration_s: 5.0,
+            });
+        }
 
         {
             let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -3351,11 +3721,31 @@ impl BeamController {
         }
 
         if let Some(item) = to_deliver.take() {
-            let paths: Vec<PathBuf> = item.paths.iter().map(PathBuf::from).collect();
-            if paths.iter().all(|p| p.exists()) {
-                self.send_to_friend(&item.friend_key, paths, Vec::new(), item.text, Some(item.id));
-            } else {
+            {
+                let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                if g.busy_transfer || g.phone_session.is_some() {
+                    // Busy: try again soon (C# TrySendQueued restarts _laterSoon).
+                    g.next_send_later_check_ms = now_ms.saturating_add(5_000);
+                    return;
+                }
+            }
+            // The files still there go; none left drops the item (C# TrySendQueued).
+            let paths: Vec<PathBuf> = item
+                .paths
+                .iter()
+                .map(PathBuf::from)
+                .filter(|p| p.is_file())
+                .collect();
+            if paths.is_empty() {
                 self.remove_queued_send(&item.id);
+                ctx.push_cmd(SocialCommand::ShowPeek {
+                    glyph: Some(LATER_GLYPH.to_string()),
+                    title: L10n::format_str("Not sent to {0}: the files are gone", &[&item.friend_name]),
+                    subtitle: String::new(),
+                    duration_s: 5.0,
+                });
+            } else {
+                self.send_to_friend(&item.friend_key, paths, Vec::new(), item.text, Some(item.id));
             }
         }
     }
@@ -3475,6 +3865,8 @@ enum OfferDecision {
 }
 
 struct StreamOfferEntry {
+    /// Tells this offer from a newer one by the same friend.
+    id: String,
     tx: oneshot::Sender<OfferDecision>,
 }
 
@@ -3487,6 +3879,8 @@ struct StreamSession {
 
 struct StreamInner {
     ctx: BeamStreamContext,
+    /// Notch hidden or a call ringing: stream invitations are declined (C# `OnStreamOffered`).
+    unavailable: bool,
     host: Arc<StreamHost>,
     streaming: Arc<AtomicBool>,
     capture_cancel: Option<CancelToken>,
@@ -3541,6 +3935,7 @@ impl StreamController {
                 viewer_ended: Arc::new(Mutex::new(None)),
                 viewer_reconnecting: Arc::new(Mutex::new(None)),
                 pending_offers: HashMap::new(),
+                unavailable: false,
                 active_invites: HashSet::new(),
                 stream_sessions: HashMap::new(),
                 reconnecting_viewers: HashSet::new(),
@@ -4008,9 +4403,11 @@ impl StreamController {
             return;
         }
 
-        let dev_loopback = std::env::var("HOLM_DEV_STREAM")
-            .ok()
-            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+        // A debug aid only: release builds never stream to themselves.
+        let dev_loopback = cfg!(debug_assertions)
+            && std::env::var("HOLM_DEV_STREAM")
+                .ok()
+                .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
 
         if dev_loopback {
             let cancel = {
@@ -4355,7 +4752,7 @@ impl StreamController {
         let name = friend.name.clone();
         let color = friend.color.clone();
 
-        let (ctx, selftest, quiet_now, relay_host, relay_port) = {
+        let (ctx, selftest, away, quiet_now, relay_host, relay_port) = {
             let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             let s = g.ctx.settings.lock().unwrap_or_else(|e| e.into_inner());
             let (rh, rp) = BeamController::relay_endpoint(&s);
@@ -4363,23 +4760,54 @@ impl StreamController {
                 .stream_quiet_until
                 .get(&key)
                 .is_some_and(|&u| Instant::now() < u);
-            (g.ctx.clone(), g.ctx.selftest_mode, quiet, rh, rp)
+            (g.ctx.clone(), g.ctx.selftest_mode, g.unavailable || !s.beam, quiet, rh, rp)
         };
 
         if selftest {
             return;
         }
+        if away {
+            // Nobody would see it, or Beam is off: say no straight away (C# OnStreamOffered).
+            Diag::log("Declining a stream: busy");
+            ctx.spawn_async(async move {
+                Self::decline_stream_with_prelink(
+                    &secret,
+                    &relay_host,
+                    relay_port,
+                    None,
+                    CancelToken::new(),
+                )
+                .await;
+            });
+            return;
+        }
+        if ctx
+            .friends
+            .guard()
+            .is_offer_in_cooldown(&key, Timestamp::now().as_second())
+        {
+            Diag::log(&format!(
+                "Stream: {name} is in offer cooldown, ignoring silently"
+            ));
+            return;
+        }
         if quiet_now {
-            Diag::log(&format!("Stream: {name} invites again, declined quietly"));
-            Self::spawn_decline_stream(&ctx, secret, relay_host, relay_port);
+            Diag::log(&format!("Stream: {name} invites again, ignored quietly"));
             return;
         }
 
         let (tx, rx) = oneshot::channel();
+        let offer_id = next_tag("stream-offer");
         let replaced = {
             let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             let old = std::mem::take(&mut g.pending_offers);
-            g.pending_offers.insert(key.clone(), StreamOfferEntry { tx });
+            g.pending_offers.insert(
+                key.clone(),
+                StreamOfferEntry {
+                    id: offer_id.clone(),
+                    tx,
+                },
+            );
             old
         };
         for (old_k, entry) in replaced {
@@ -4430,17 +4858,24 @@ impl StreamController {
                 _ = tokio::time::sleep(STREAM_OFFER_TIMEOUT) => OfferDecision::SilentCancel,
                 res = rx => res.unwrap_or(OfferDecision::SilentCancel),
             };
-            {
+            let superseded = {
                 let mut g = ctrl.inner.lock().unwrap_or_else(|e| e.into_inner());
-                g.pending_offers.remove(&key);
+                // A newer offer by the same friend owns the entry and the card now.
+                let superseded = g.pending_offers.get(&key).is_some_and(|e| e.id != offer_id);
+                if !superseded {
+                    g.pending_offers.remove(&key);
+                }
                 if matches!(decision, OfferDecision::Watch) {
                     g.stream_quiet_until.remove(&key);
                 } else if matches!(decision, OfferDecision::Decline) {
                     g.stream_quiet_until
                         .insert(key.clone(), Instant::now() + STREAM_QUIET_PERIOD);
                 }
+                superseded
+            };
+            if !superseded {
+                ctx.push_cmd(SocialCommand::HideTaskIfTag(tag.clone()));
             }
-            ctx.push_cmd(SocialCommand::HideTask);
 
             match decision {
                 OfferDecision::Watch => {
@@ -4470,12 +4905,28 @@ impl StreamController {
         });
     }
 
+    pub fn set_unavailable(&self, unavailable: bool) {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).unavailable = unavailable;
+    }
+
+    /// Drops a ringing stream offer without an answer (C# `DiscardStreamOffer`).
+    pub fn discard_pending_offer(&self) {
+        let old = std::mem::take(&mut self.inner.lock().unwrap_or_else(|e| e.into_inner()).pending_offers);
+        for (_, e) in old {
+            let _ = e.tx.send(OfferDecision::SilentCancel);
+        }
+    }
+
     pub fn respond_stream_offer(&self, friend_key: &str, accept: bool) {
         let entry = {
             let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             if !accept {
                 g.stream_quiet_until
                     .insert(friend_key.to_string(), Instant::now() + STREAM_QUIET_PERIOD);
+                g.ctx
+                    .friends
+                    .guard()
+                    .record_offer_declined(friend_key, Timestamp::now().as_second());
             } else {
                 g.stream_quiet_until.remove(friend_key);
             }
@@ -4488,13 +4939,6 @@ impl StreamController {
                 OfferDecision::Decline
             });
         }
-    }
-
-    fn spawn_decline_stream(ctx: &BeamStreamContext, secret: Vec<u8>, host: String, port: u16) {
-        ctx.clone().spawn_async(async move {
-            let cancel = CancelToken::new();
-            Self::decline_stream_with_prelink(&secret, &host, port, None, cancel).await;
-        });
     }
 
     async fn decline_stream_with_prelink(
@@ -4512,34 +4956,42 @@ impl StreamController {
             pre_cancel.cancel();
             return;
         };
-        let stream_res = match pre_link {
-            Some(handle) => match tokio::time::timeout(Duration::from_secs(30), handle).await {
-                Ok(Ok(Ok(s))) => Ok(s),
-                Ok(Ok(Err(e))) => Err(e),
-                _ => {
-                    pre_cancel.cancel();
-                    Err(RelayError::Closed)
+        let Ok(_slot) = DECLINE_SLOTS.try_acquire() else {
+            pre_cancel.cancel();
+            return;
+        };
+        let direct_cancel = CancelToken::new();
+        let declining = async {
+            let stream_res = match pre_link {
+                Some(handle) => match handle.await {
+                    Ok(res) => res,
+                    Err(_) => Err(RelayError::Closed),
+                },
+                None => {
+                    RelayLink::connect_with_retry(
+                        relay_host,
+                        relay_port,
+                        &token,
+                        Duration::from_secs(10),
+                        RelayLink::DEFAULT_RETRY_DELAY,
+                        &direct_cancel,
+                    )
+                    .await
                 }
-            },
-            None => {
-                let c = CancelToken::new();
-                RelayLink::connect_with_retry(
-                    relay_host,
-                    relay_port,
-                    &token,
-                    Duration::from_secs(10),
-                    RelayLink::DEFAULT_RETRY_DELAY,
-                    &c,
-                )
-                .await
+            };
+            if let Ok(stream) = stream_res
+                && let Ok(ch) = SecureChannel::new(stream, &*key, false, None, true)
+            {
+                let _ = StreamProtocol::decline_async(&ch).await;
+                ch.close().await;
             }
         };
-        if let Ok(stream) = stream_res
-            && let Ok(ch) = SecureChannel::new(stream, &*key, false, None, true)
-        {
-            let _ = StreamProtocol::decline_async(&ch).await;
-            ch.close().await;
+        if tokio::time::timeout(DECLINE_TIMEOUT, declining).await.is_err() {
+            Diag::log("Couldn't decline a stream: timed out");
         }
+        // Ends a relay wait that is still running; a finished one is unaffected.
+        pre_cancel.cancel();
+        direct_cancel.cancel();
     }
 
     async fn watch_stream_secret_with_prelink(
@@ -4673,6 +5125,20 @@ impl StreamController {
                                         last_error = None;
                                     }
                                     Err(StreamError::Cancelled) => break,
+                                    Err(
+                                        e @ (StreamError::InvalidData(_)
+                                        | StreamError::FrameTooLarge),
+                                    ) => {
+                                        Diag::log(&format!(
+                                            "Stream aborted due to protocol violation from {friend_name}: {e}"
+                                        ));
+                                        let why =
+                                            format!("Stopped watching {friend_name}'s stream");
+                                        *ended_slot.lock().unwrap_or_else(|e| e.into_inner()) =
+                                            Some(why.clone());
+                                        ctx.push_cmd(SocialCommand::StreamViewerEnded(why));
+                                        break;
+                                    }
                                     Err(e) => {
                                         let desc = describe_stream_error(&e);
                                         Diag::log(&format!(
@@ -4960,6 +5426,22 @@ impl BeamStreamState {
     }
 }
 
+
+/// The peek after something went on the shelf (`AddToShelf`): what was added, and how full it is.
+pub(crate) fn shelf_peek(added: usize, count: usize) -> (String, String) {
+    let title = match added {
+        0 => crate::l10n::L10n::t("Already on the shelf"),
+        1 => crate::l10n::L10n::t("On the shelf"),
+        n => crate::l10n::L10n::format_str("{0} items on the shelf", &[n.to_string().as_str()]),
+    };
+    let subtitle = if count == 1 {
+        crate::l10n::L10n::t("1 item")
+    } else {
+        crate::l10n::L10n::format_str("{0} items", &[count.to_string().as_str()])
+    };
+    (title, subtitle)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5017,6 +5499,18 @@ mod tests {
     }
 
     #[test]
+    fn add_friend_message_splits_into_title_and_detail_as_in_csharp() {
+        assert_eq!(
+            split_add_friend_message("Sent to Ana. You'll be friends as soon as their Holm is on."),
+            ("Sent to Ana".to_string(), "You'll be friends as soon as their Holm is on.".to_string())
+        );
+        assert_eq!(
+            split_add_friend_message("You and Ana are now friends."),
+            ("You and Ana are now friends".to_string(), String::new())
+        );
+    }
+
+    #[test]
     fn stream_constants_own_device_dedup_and_error_codes() {
         assert_eq!(STREAM_FRAME_INTERVAL, Duration::from_millis(42));
         assert_eq!(MAX_STREAM_RECONNECTS, 5);
@@ -5052,6 +5546,8 @@ mod tests {
 
     #[tokio::test]
     async fn stream_quiet_debounce_and_viewer_reconnect_over_local_relay() {
+        // The relay of this test is on this computer.
+        holm_core::security::SecurityGuards::set_allow_loopback_for_tests(true);
         let dir = TempDir::new().unwrap();
         let (ctx, _) = test_bs_ctx(dir.path(), Some(tokio::runtime::Handle::current()));
         let stream_ctrl = StreamController::new(ctx.clone());
@@ -5187,7 +5683,7 @@ mod tests {
         let recv_cancel = cancel.clone();
         let recv_task = tokio::spawn(async move {
             recv_beam
-                .receive_on_channel_with_options(&recv_ch_task, "MyOtherPC", true, &recv_cancel)
+                .receive_on_channel_with_options(&recv_ch_task, "MyOtherPC", true, true, &recv_cancel)
                 .await;
         });
 
@@ -5213,5 +5709,49 @@ mod tests {
             name: "hello.txt".to_string(),
             size: 21,
         };
+
+        // A risky file still asks, even from our own other PC.
+        let risky = src_dir.join("tool.exe");
+        fs::write(&risky, b"MZ").unwrap();
+        let (a_stream, b_stream) = tokio::io::duplex(64 * 1024);
+        let sender_ch = SecureChannel::new(a_stream, &ch_key, true, None, true).unwrap();
+        let recv_ch = SecureChannel::new(b_stream, &ch_key, false, None, true).unwrap();
+        let recv_beam = beam.clone();
+        let ask_cancel = CancelToken::new();
+        let recv_cancel = ask_cancel.clone();
+        let recv_task = tokio::spawn(async move {
+            recv_beam
+                .receive_on_channel_with_options(&recv_ch, "MyOtherPC", true, true, &recv_cancel)
+                .await
+        });
+        let send_task = tokio::spawn(async move {
+            FileTransfer::send_async(
+                &sender_ch,
+                "MyOtherPC",
+                &[risky],
+                None,
+                &CancelToken::new(),
+                false,
+            )
+            .await
+        });
+        let mut asked = false;
+        for _ in 0..300 {
+            asked = ctx.ui_commands.lock().unwrap().iter().any(|c| {
+                matches!(
+                    c,
+                    SocialCommand::ShowTask { primary_label: Some(l), .. } if l == "Accept"
+                )
+            });
+            if asked {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(asked);
+        ask_cancel.cancel();
+        let _ = tokio::time::timeout(Duration::from_secs(5), recv_task).await;
+        let _ = tokio::time::timeout(Duration::from_secs(5), send_task).await;
+        assert!(!dl_dir.join("tool.exe").exists());
     }
 }

@@ -92,6 +92,10 @@ pub enum CursorKind {
     Move,
     EwResize,
     NsResize,
+    /// Top-left / bottom-right corner resize.
+    NwseResize,
+    /// Top-right / bottom-left corner resize.
+    NeswResize,
     Grab,
     Grabbing,
     Crosshair,
@@ -118,6 +122,7 @@ pub enum KeyCode {
     Z,
     Y,
     F11,
+    Insert,
     Char(char),
     Other(u32),
 }
@@ -184,6 +189,8 @@ pub enum PointerButton {
     Left,
     Middle,
     Right,
+    /// The mouse's back side button (XButton1, X11 button 8, `BTN_SIDE`).
+    Back,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -250,6 +257,8 @@ pub struct TextNodeData {
     pub style: TextStyle,
     pub cached_layout: Option<TextLayout>,
     pub cached_max_width: Option<f32>,
+    /// A person's own text (a name, a message): shown as typed, never translated.
+    pub verbatim: bool,
 }
 
 impl TextNodeData {
@@ -259,6 +268,15 @@ impl TextNodeData {
             style,
             cached_layout: None,
             cached_max_width: None,
+            verbatim: false,
+        }
+    }
+
+    /// Text node for a person's own text, which must not be translated.
+    pub fn verbatim(text: impl Into<String>, style: TextStyle) -> Self {
+        Self {
+            verbatim: true,
+            ..Self::new(text, style)
         }
     }
 }
@@ -303,10 +321,27 @@ pub struct TextInputState {
     pub submit_on_enter: bool,
     pub max_length: Option<usize>,
     pub scroll_offset_x: f32,
+    /// Multiline: how far the text is scrolled up to keep the caret in view.
+    pub scroll_offset_y: f32,
     pub caret_color: Option<Color32>,
     pub selection_color: Option<Color32>,
     pub cached_layout: Option<TextLayout>,
+    /// (text, caret) before each edit, for Ctrl+Z / Ctrl+Y.
+    pub undo_stack: Vec<(String, usize)>,
+    pub redo_stack: Vec<(String, usize)>,
+    pub last_edit: EditKind,
 }
+
+/// Consecutive edits of the same kind (typing a word, holding Backspace) undo as one step.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum EditKind {
+    #[default]
+    None,
+    Typing,
+    Deleting,
+}
+
+const UNDO_LIMIT: usize = 100;
 
 impl TextInputState {
     /// Returns the text to display/measure: placeholder when empty, `password_char` repeated
@@ -385,6 +420,108 @@ impl TextInputState {
         }
         changed
     }
+
+    /// Runs `f`, an edit; when it changed the text, remembers the text before it for undo.
+    fn edit(&mut self, kind: EditKind, f: impl FnOnce(&mut Self) -> bool) -> bool {
+        let before = (self.text.clone(), self.caret_index);
+        if !f(self) {
+            return false;
+        }
+        if kind == EditKind::None || kind != self.last_edit {
+            self.undo_stack.push(before);
+            if self.undo_stack.len() > UNDO_LIMIT {
+                self.undo_stack.remove(0);
+            }
+        }
+        self.redo_stack.clear();
+        self.last_edit = kind;
+        true
+    }
+
+    fn restore(&mut self, from_undo: bool) -> bool {
+        let (take, keep) = if from_undo {
+            (&mut self.undo_stack, &mut self.redo_stack)
+        } else {
+            (&mut self.redo_stack, &mut self.undo_stack)
+        };
+        let Some((text, caret)) = take.pop() else {
+            return false;
+        };
+        keep.push((std::mem::replace(&mut self.text, text), self.caret_index));
+        self.caret_index = caret;
+        self.selection_anchor = None;
+        self.last_edit = EditKind::None;
+        self.cached_layout = None;
+        self.clamp_indices();
+        true
+    }
+
+    pub fn undo(&mut self) -> bool {
+        self.restore(true)
+    }
+
+    pub fn redo(&mut self) -> bool {
+        self.restore(false)
+    }
+
+    /// Moves the caret to `target`; with `extend` the selection grows from where it was.
+    fn move_caret(&mut self, target: usize, extend: bool) {
+        if extend {
+            if self.selection_anchor.is_none() {
+                self.selection_anchor = Some(self.caret_index);
+            }
+        } else {
+            self.selection_anchor = None;
+        }
+        self.caret_index = clamp_to_char_boundary(&self.text, target);
+        if self.selection_anchor == Some(self.caret_index) {
+            self.selection_anchor = None;
+        }
+        self.last_edit = EditKind::None;
+    }
+
+    /// Deletes the selection, or `start..end` when nothing is selected.
+    fn delete_range_or_selection(&mut self, start: usize, end: usize) -> bool {
+        self.edit(EditKind::Deleting, |input| {
+            if input.delete_selection() {
+                return true;
+            }
+            if start >= end {
+                return false;
+            }
+            input.text.drain(start..end);
+            input.caret_index = start;
+            input.selection_anchor = None;
+            input.cached_layout = None;
+            true
+        })
+    }
+
+    /// Byte index in `text` under the local point, from the last drawn layout.
+    fn hit_index(&self, lx: f32, ly: f32) -> Option<usize> {
+        let laid = self.cached_layout.as_ref()?;
+        let (hx, hy) = if self.multiline {
+            (lx, ly + self.scroll_offset_y)
+        } else {
+            (lx + self.scroll_offset_x, ly)
+        };
+        let hit = laid.hit_test_point(hx, hy)?;
+        Some(self.display_to_text_index(&laid.text, hit.byte_index))
+    }
+
+    fn display_to_text_index(&self, display: &str, byte: usize) -> usize {
+        if self.password_char.is_some() {
+            let clamped = clamp_to_char_boundary(display, byte);
+            let scalar_idx = display[..clamped].chars().count();
+            self.text
+                .char_indices()
+                .nth(scalar_idx)
+                .map(|(b, _)| b)
+                .unwrap_or(self.text.len())
+        } else {
+            clamp_to_char_boundary(&self.text, byte)
+        }
+    }
 }
 
 pub trait CustomControl: Send + Sync {
@@ -399,6 +536,11 @@ pub trait CustomControl: Send + Sync {
 
     fn needs_frames(&self) -> bool {
         false
+    }
+
+    /// Seconds between the frames it needs while `needs_frames`; 0 is every frame (60 fps).
+    fn frame_interval_s(&self) -> f64 {
+        0.0
     }
 }
 
@@ -443,6 +585,8 @@ pub struct UiNode {
     pub kind: NodeKind,
     pub dirty: DirtyFlags,
     pub handlers: EventHandlers,
+    /// Shown beside the pointer after it rested on the node (`Scene::set_tooltip`).
+    pub tooltip: Option<String>,
     last_auto_scroll_content: [f32; 2],
 }
 
@@ -455,7 +599,45 @@ pub struct Scene {
     pub captured_node: Option<NodeId>,
     pub focused_node: Option<NodeId>,
     pressed_path: Vec<NodeId>,
+    /// Text input being drag-selected: (node, where the selection started).
+    text_drag: Option<(NodeId, usize)>,
+    /// Last left press, to count double and triple clicks when the host gives no count.
+    last_press: Option<(std::time::Instant, [f32; 2], u8)>,
     last_available: [f32; 2],
+    /// The colours of this window's tooltips; the window sets them from its design.
+    pub tooltip_look: TooltipLook,
+    tip: Option<Tip>,
+    /// The focused text field's caret as last painted (window coordinates, before layer
+    /// transforms), for the host's IME window.
+    pub ime_caret: Option<Rect>,
+    /// Custom nodes, the only ones that can ask for frames (`needs_frames` runs every loop).
+    custom_nodes: Vec<NodeId>,
+}
+
+/// How a tooltip is drawn.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TooltipLook {
+    pub fill: Color32,
+    pub ink: Color32,
+    pub edge: Color32,
+}
+
+impl Default for TooltipLook {
+    fn default() -> Self {
+        Self {
+            fill: Color32(0xFF24_262B),
+            ink: Color32(0xFFF2_F2F2),
+            edge: Color32(0x33FF_FFFF),
+        }
+    }
+}
+
+/// The tooltip of the node under the pointer: waiting for the pointer to rest, or showing.
+struct Tip {
+    owner: NodeId,
+    at: [f32; 2],
+    since: std::time::Instant,
+    shown: bool,
 }
 
 impl Default for Scene {
@@ -493,6 +675,7 @@ impl Scene {
             },
             dirty: DirtyFlags::all(),
             handlers: EventHandlers::default(),
+            tooltip: None,
             last_auto_scroll_content: [0.0, 0.0],
         });
         let _ = taffy.set_node_context(root_taffy, Some(root));
@@ -504,13 +687,20 @@ impl Scene {
             captured_node: None,
             focused_node: None,
             pressed_path: Vec::new(),
+            text_drag: None,
+            last_press: None,
             last_available: [0.0, 0.0],
+            tooltip_look: TooltipLook::default(),
+            tip: None,
+            ime_caret: None,
+            custom_nodes: Vec::new(),
         }
     }
 
     pub fn add_node(&mut self, parent: NodeId, style: Style, kind: NodeKind) -> NodeId {
         let saved_display = style.display;
         let focusable = matches!(kind, NodeKind::TextInput(_));
+        let custom = matches!(kind, NodeKind::Custom(_));
         let taffy_node = self
             .taffy
             .new_leaf(style.clone())
@@ -533,9 +723,13 @@ impl Scene {
             kind,
             dirty: DirtyFlags::all(),
             handlers: EventHandlers::default(),
+            tooltip: None,
             last_auto_scroll_content: [0.0, 0.0],
         });
         let _ = self.taffy.set_node_context(taffy_node, Some(id));
+        if custom {
+            self.custom_nodes.push(id);
+        }
         if let Some(p) = self.nodes.get_mut(parent) {
             p.children.push(id);
             let p_taffy = p.taffy_node;
@@ -559,6 +753,9 @@ impl Scene {
             self.set_focus(None);
         }
         if let Some(node) = self.nodes.remove(id) {
+            if matches!(node.kind, NodeKind::Custom(_)) {
+                self.custom_nodes.retain(|&c| c != id);
+            }
             if let Some(parent_id) = node.parent {
                 if let Some(parent) = self.nodes.get_mut(parent_id) {
                     parent.children.retain(|&c| c != id);
@@ -633,6 +830,10 @@ impl Scene {
         if !node.visible {
             applied.display = Display::None;
         }
+        // Views set the same style on every animation frame: that must not lay out again.
+        if node.style == applied {
+            return;
+        }
         node.style = applied.clone();
         let taffy_node = node.taffy_node;
         let _ = self.taffy.set_style(taffy_node, applied);
@@ -656,6 +857,134 @@ impl Scene {
             data.cached_layout = None;
             data.cached_max_width = None;
             self.mark_dirty(id, DirtyFlags::LAYOUT | DirtyFlags::PAINT);
+        }
+    }
+
+    /// Gives a node a tooltip (or takes it away): shown beside the pointer once it has rested there.
+    pub fn set_tooltip(&mut self, id: NodeId, text: Option<&str>) {
+        let text = text.filter(|t| !t.is_empty());
+        let Some(node) = self.nodes.get_mut(id) else {
+            return;
+        };
+        // Set again with the same text (a header that is refreshed): the tooltip that shows stays.
+        if node.tooltip.as_deref() == text {
+            return;
+        }
+        node.tooltip = text.map(str::to_string);
+        if self.tip.as_ref().is_some_and(|t| t.owner == id) {
+            self.hide_tooltip();
+        }
+    }
+
+    /// The tooltip that shows now.
+    pub fn shown_tooltip(&self) -> Option<&str> {
+        let tip = self.tip.as_ref().filter(|t| t.shown)?;
+        self.nodes.get(tip.owner)?.tooltip.as_deref()
+    }
+
+    /// A tooltip waits for the pointer to rest: the window must look again soon.
+    pub fn tooltip_waiting(&self) -> bool {
+        self.tip.as_ref().is_some_and(|t| !t.shown)
+    }
+
+    /// Shows the waiting tooltip when the pointer has rested for `delay`; true when it appeared.
+    pub fn show_due_tooltip(&mut self, delay: std::time::Duration) -> bool {
+        let Some(tip) = self.tip.as_mut().filter(|t| !t.shown && t.since.elapsed() >= delay) else {
+            return false;
+        };
+        tip.shown = true;
+        self.mark_dirty(self.root, DirtyFlags::PAINT);
+        true
+    }
+
+    /// Takes the tooltip away: the pointer left, or a click, the wheel or a key came.
+    pub fn hide_tooltip(&mut self) {
+        if self.tip.take().is_some_and(|t| t.shown) {
+            self.mark_dirty(self.root, DirtyFlags::PAINT);
+        }
+    }
+
+    /// Follows the pointer: the innermost node under it that has a tooltip owns the next one.
+    fn track_tooltip(&mut self, x: f32, y: f32) {
+        let owner = self
+            .hovered_path
+            .iter()
+            .rev()
+            .copied()
+            .find(|id| self.nodes.get(*id).is_some_and(|n| n.tooltip.is_some()));
+        match (self.tip.as_mut(), owner) {
+            (Some(tip), Some(owner)) if tip.owner == owner => {
+                if !tip.shown {
+                    tip.at = [x, y];
+                }
+            }
+            (_, owner) => {
+                self.hide_tooltip();
+                self.tip = owner.map(|owner| Tip {
+                    owner,
+                    at: [x, y],
+                    since: std::time::Instant::now(),
+                    shown: false,
+                });
+            }
+        }
+    }
+
+    fn paint_tooltip(&self, list: &mut DisplayList, text_engine: &mut TextEngine) {
+        let Some(tip) = self.tip.as_ref().filter(|t| t.shown) else {
+            return;
+        };
+        let Some(text) = self.nodes.get(tip.owner).and_then(|n| n.tooltip.as_deref()) else {
+            return;
+        };
+        const PAD: [f32; 2] = [8.0, 5.0];
+        const GAP: f32 = 4.0;
+        let [win_w, win_h] = self.last_available;
+        let style = TextStyle {
+            font_size: 12.0,
+            color: self.tooltip_look.ink,
+            ..TextStyle::default()
+        };
+        let max_w = Some((win_w - 2.0 * (PAD[0] + GAP)).clamp(40.0, 320.0));
+        let layout = text_engine.layout_text(text, &style, max_w);
+        let width = layout.width.ceil() + 2.0 * PAD[0];
+        let height = layout.height.ceil() + 2.0 * PAD[1];
+        // Under the pointer's arrow; above it and further left where the window ends.
+        let mut y = tip.at[1] + 20.0;
+        if y + height > win_h - GAP {
+            y = tip.at[1] - height - 8.0;
+        }
+        let rect = Rect {
+            x: (tip.at[0] + 12.0).min(win_w - width - GAP).max(GAP),
+            y: y.max(GAP),
+            width,
+            height,
+        };
+        list.push(DisplayCommand::FillRoundedRect {
+            rect,
+            radii: [6.0; 4],
+            brush: Brush::Solid(self.tooltip_look.fill),
+            shadow: None,
+        });
+        list.push(DisplayCommand::StrokeRoundedRect {
+            rect,
+            radii: [6.0; 4],
+            brush: Brush::Solid(self.tooltip_look.edge),
+            width: 1.0,
+        });
+        for run in &layout.runs {
+            list.push(DisplayCommand::DrawGlyphRun {
+                color: run.color,
+                glyphs: run
+                    .glyphs
+                    .iter()
+                    .map(|g| crate::display_list::PositionedGlyph {
+                        glyph_key: g.glyph_key,
+                        x: rect.x + PAD[0] + g.x,
+                        y: rect.y + PAD[1] + g.y,
+                    })
+                    .collect(),
+            });
         }
     }
 
@@ -851,8 +1180,15 @@ impl Scene {
     /// Emits a fresh shared `DisplayList` for the retained tree without re-running `taffy`.
     pub fn paint(&mut self, text_engine: &mut TextEngine) -> DisplayList {
         let mut list = DisplayList::new();
-        self.paint_node(self.root, [0.0, 0.0], &mut list, text_engine);
+        self.paint_into(text_engine, &mut list);
         list
+    }
+
+    /// As `paint`, appending to `list` (a cleared list keeps its buffer).
+    pub fn paint_into(&mut self, text_engine: &mut TextEngine, list: &mut DisplayList) {
+        self.ime_caret = None;
+        self.paint_node(self.root, [0.0, 0.0], list, text_engine);
+        self.paint_tooltip(list, text_engine);
     }
 
     fn paint_node(
@@ -869,16 +1205,10 @@ impl Scene {
             return;
         }
 
-        let (layout, transform, clip_to_bounds, custom_clip, children) = {
+        let (layout, transform, clip_to_bounds) = {
             let n = &mut self.nodes[id];
             n.dirty.remove(DirtyFlags::PAINT | DirtyFlags::TRANSFORM);
-            (
-                n.layout,
-                n.transform,
-                n.clip_to_bounds,
-                n.custom_clip.clone(),
-                n.children.clone(),
-            )
+            (n.layout, n.transform, n.clip_to_bounds)
         };
 
         if transform.opacity <= 0.0 {
@@ -891,6 +1221,10 @@ impl Scene {
             layout.width,
             layout.height,
         );
+        let custom_clip = self.nodes[id]
+            .custom_clip
+            .as_ref()
+            .map(|clip| offset_clip_shape(clip, rect.x, rect.y));
 
         let pushed_layer = !transform.is_identity();
         if pushed_layer {
@@ -902,11 +1236,7 @@ impl Scene {
 
         let mut clip_count = 0usize;
         if let Some(clip) = custom_clip {
-            list.push(DisplayCommand::PushClip(offset_clip_shape(
-                clip,
-                rect.x,
-                rect.y,
-            )));
+            list.push(DisplayCommand::PushClip(clip));
             clip_count += 1;
         } else if clip_to_bounds {
             list.push(DisplayCommand::PushClip(ClipShape::Rect(rect)));
@@ -914,6 +1244,7 @@ impl Scene {
         }
 
         let mut child_origin = [rect.x, rect.y];
+        let mut caret_at = None;
         {
             let node = &mut self.nodes[id];
             match &mut node.kind {
@@ -949,11 +1280,20 @@ impl Scene {
                 }
                 NodeKind::Text(data) => {
                     let max_w = (rect.width > 0.0).then_some(rect.width);
-                    let needs_rebuild = data.cached_layout.is_none()
-                        || data.cached_max_width.map(|w| (w - rect.width).abs() > 0.25).unwrap_or(max_w.is_some());
+                    let needs_rebuild = match (&data.cached_layout, data.cached_max_width) {
+                        (None, _) => true,
+                        (Some(_), None) => max_w.is_some(),
+                        (Some(laid), Some(w)) => {
+                            (w - rect.width).abs() > 0.25
+                                && !same_layout_at_width(laid, &data.style, rect.width)
+                        }
+                    };
                     if needs_rebuild {
-                        data.cached_layout =
-                            Some(text_engine.layout_text(&data.text, &data.style, max_w));
+                        data.cached_layout = Some(if data.verbatim {
+                            text_engine.layout_text_verbatim(&data.text, &data.style, max_w)
+                        } else {
+                            text_engine.layout_text(&data.text, &data.style, max_w)
+                        });
                         data.cached_max_width = max_w;
                     }
                     if let Some(ref laid) = data.cached_layout {
@@ -979,16 +1319,7 @@ impl Scene {
                     size,
                     color,
                 } => {
-                    let mut s = String::with_capacity(4);
-                    s.push(*codepoint);
-                    let style = TextStyle {
-                        font_family: "icons".to_string(),
-                        font_size: *size,
-                        color: *color,
-                        ..TextStyle::default()
-                    };
-                    let laid = text_engine.layout_text(&s, &style, None);
-                    for run in &laid.runs {
+                    for run in text_engine.icon_runs(*codepoint, *size, *color) {
                         let glyphs = run
                             .glyphs
                             .iter()
@@ -1074,8 +1405,10 @@ impl Scene {
                         }
                         if input.focused {
                             let caret_h = (input.style.font_size * 1.2).min(rect.height.max(1.0));
+                            let caret = Rect::new(rect.x, rect.y, 1.5, caret_h);
+                            caret_at = Some(caret);
                             list.push(DisplayCommand::FillRoundedRect {
-                                rect: Rect::new(rect.x, rect.y, 1.5, caret_h),
+                                rect: caret,
                                 radii: [0.0; 4],
                                 brush: Brush::Solid(
                                     input.caret_color.unwrap_or(input.style.color),
@@ -1085,7 +1418,7 @@ impl Scene {
                         }
                     } else {
                         let display_text = input.display_string().into_owned();
-                        let laid = text_engine.layout_text(&display_text, &style, max_w);
+                        let laid = text_engine.layout_text_verbatim(&display_text, &style, max_w);
                         input.cached_layout = Some(laid);
 
                         let caret_w = 1.5_f32;
@@ -1184,13 +1517,15 @@ impl Scene {
                             }
 
                             if input.focused {
+                                let caret = Rect::new(
+                                    rect.x + caret_x - input.scroll_offset_x,
+                                    rect.y,
+                                    caret_w,
+                                    caret_h,
+                                );
+                                caret_at = Some(caret);
                                 list.push(DisplayCommand::FillRoundedRect {
-                                    rect: Rect::new(
-                                        rect.x + caret_x - input.scroll_offset_x,
-                                        rect.y,
-                                        caret_w,
-                                        caret_h,
-                                    ),
+                                    rect: caret,
                                     radii: [0.0; 4],
                                     brush: Brush::Solid(
                                         input.caret_color.unwrap_or(input.style.color),
@@ -1200,11 +1535,25 @@ impl Scene {
                             }
                         } else {
                             input.scroll_offset_x = 0.0;
-                            let line_h = input
-                                .style
-                                .line_height
-                                .unwrap_or(input.style.font_size * 1.25);
+                            // Caret, selection and scroll follow the laid-out (wrapped) lines.
+                            if let Some(laid) = input.cached_layout.as_ref() {
+                            let caret = laid.caret_rect(disp_caret, caret_w);
+                            let view_h = rect.height.max(1.0);
+                            let mut sy = if input.scroll_offset_y.is_finite() {
+                                input.scroll_offset_y
+                            } else {
+                                0.0
+                            };
+                            if input.focused {
+                                if caret.y < sy {
+                                    sy = caret.y;
+                                } else if caret.y + caret.height > sy + view_h {
+                                    sy = caret.y + caret.height - view_h;
+                                }
+                            }
+                            sy = sy.clamp(0.0, (laid.height - view_h).max(0.0));
 
+                            let mut cmds = Vec::new();
                             if input.focused
                                 && let Some((sel_s, sel_e)) = input.selection_range()
                             {
@@ -1215,82 +1564,53 @@ impl Scene {
                                         .selection_color
                                         .unwrap_or(Color32::from_argb(96, 80, 150, 255)),
                                 );
-                                let mut offset = 0usize;
-                                for (line_idx, line_str) in display_text.split('\n').enumerate() {
-                                    let line_end = offset + line_str.len();
-                                    let ov_s = ds.max(offset);
-                                    let ov_e = de.min(line_end);
-                                    if ov_s < ov_e {
-                                        let sx0 = measure_prefix_width(
-                                            text_engine,
-                                            &display_text[offset..ov_s],
-                                            &input.style,
-                                        );
-                                        let sx1 = measure_prefix_width(
-                                            text_engine,
-                                            &display_text[offset..ov_e],
-                                            &input.style,
-                                        );
-                                        if sx1 > sx0 {
-                                            list.push(DisplayCommand::FillRoundedRect {
-                                                rect: Rect::new(
-                                                    rect.x + sx0,
-                                                    rect.y + (line_idx as f32) * line_h,
-                                                    sx1 - sx0,
-                                                    line_h.min(rect.height.max(1.0)),
-                                                ),
-                                                radii: [2.0; 4],
-                                                brush: sel_brush.clone(),
-                                                shadow: None,
-                                            });
-                                        }
+                                for r in laid.selection_rects(ds, de) {
+                                    if r.width > 0.0 {
+                                        cmds.push(DisplayCommand::FillRoundedRect {
+                                            rect: Rect::new(rect.x + r.x, rect.y + r.y - sy, r.width, r.height),
+                                            radii: [2.0; 4],
+                                            brush: sel_brush.clone(),
+                                            shadow: None,
+                                        });
                                     }
-                                    offset = line_end + 1;
                                 }
                             }
-
-                            if let Some(ref laid) = input.cached_layout {
-                                for run in &laid.runs {
-                                    let glyphs = run
-                                        .glyphs
-                                        .iter()
-                                        .map(|g| crate::display_list::PositionedGlyph {
-                                            glyph_key: g.glyph_key,
-                                            x: rect.x + g.x,
-                                            y: rect.y + g.y,
-                                        })
-                                        .collect();
-                                    list.push(DisplayCommand::DrawGlyphRun {
-                                        color: run.color,
-                                        glyphs,
-                                    });
-                                }
+                            for run in &laid.runs {
+                                let glyphs = run
+                                    .glyphs
+                                    .iter()
+                                    .map(|g| crate::display_list::PositionedGlyph {
+                                        glyph_key: g.glyph_key,
+                                        x: rect.x + g.x,
+                                        y: rect.y + g.y - sy,
+                                    })
+                                    .collect();
+                                cmds.push(DisplayCommand::DrawGlyphRun {
+                                    color: run.color,
+                                    glyphs,
+                                });
                             }
-
                             if input.focused {
-                                let before_caret = &display_text[..disp_caret];
-                                let line_idx =
-                                    before_caret.bytes().filter(|&b| b == b'\n').count();
-                                let l_start =
-                                    before_caret.rfind('\n').map(|i| i + 1).unwrap_or(0);
-                                let caret_x = measure_prefix_width(
-                                    text_engine,
-                                    &display_text[l_start..disp_caret],
-                                    &input.style,
+                                let caret = Rect::new(
+                                    rect.x + caret.x,
+                                    rect.y + caret.y - sy,
+                                    caret_w,
+                                    caret.height.max(1.0),
                                 );
-                                list.push(DisplayCommand::FillRoundedRect {
-                                    rect: Rect::new(
-                                        rect.x + caret_x,
-                                        rect.y + (line_idx as f32) * line_h,
-                                        caret_w,
-                                        caret_h,
-                                    ),
+                                caret_at = Some(caret);
+                                cmds.push(DisplayCommand::FillRoundedRect {
+                                    rect: caret,
                                     radii: [0.0; 4],
                                     brush: Brush::Solid(
                                         input.caret_color.unwrap_or(input.style.color),
                                     ),
                                     shadow: None,
                                 });
+                            }
+                            input.scroll_offset_y = sy;
+                            for c in cmds {
+                                list.push(c);
+                            }
                             }
                         }
                     }
@@ -1301,8 +1621,15 @@ impl Scene {
             }
         }
 
-        for child in children {
+        if caret_at.is_some() {
+            self.ime_caret = caret_at;
+        }
+        // By index: painting never adds or removes nodes, and a copy of the list cost an
+        // allocation per node per frame.
+        let mut i = 0;
+        while let Some(&child) = self.nodes.get(id).and_then(|n| n.children.get(i)) {
             self.paint_node(child, child_origin, list, text_engine);
+            i += 1;
         }
 
         for _ in 0..clip_count {
@@ -1314,10 +1641,39 @@ impl Scene {
     }
 
     pub fn needs_frames(&self) -> bool {
-        self.nodes.values().any(|n| {
-            n.visible
-                && matches!(&n.kind, NodeKind::Custom(ctrl) if ctrl.needs_frames())
-        })
+        self.frame_interval_s().is_some()
+    }
+
+    /// The shortest frame interval (seconds, 0 = every frame) the shown custom controls that
+    /// animate ask for; `None` when none animates. Hidden ones are skipped: they are not painted.
+    pub fn frame_interval_s(&self) -> Option<f64> {
+        let mut shortest: Option<f64> = None;
+        for &id in &self.custom_nodes {
+            let Some(NodeKind::Custom(ctrl)) = self.nodes.get(id).map(|n| &n.kind) else {
+                continue;
+            };
+            if !self.shown(id) || !ctrl.needs_frames() {
+                continue;
+            }
+            let interval = ctrl.frame_interval_s().max(0.0);
+            if interval == 0.0 {
+                return Some(0.0);
+            }
+            shortest = Some(shortest.map_or(interval, |s| s.min(interval)));
+        }
+        shortest
+    }
+
+    /// The node and all its ancestors are visible.
+    fn shown(&self, id: NodeId) -> bool {
+        let mut at = Some(id);
+        while let Some(n) = at.and_then(|i| self.nodes.get(i)) {
+            if !n.visible {
+                return false;
+            }
+            at = n.parent;
+        }
+        true
     }
 
     /// Reverse paint-order DFS hit-testing respecting inverse `NodeTransform`,
@@ -1362,7 +1718,7 @@ impl Scene {
         };
 
         if let Some(ref clip) = node.custom_clip {
-            let offset_clip = offset_clip_shape(clip.clone(), rect.x, rect.y);
+            let offset_clip = offset_clip_shape(clip, rect.x, rect.y);
             if !offset_clip.contains(local_pt[0], local_pt[1]) {
                 return false;
             }
@@ -1409,7 +1765,20 @@ impl Scene {
     }
 
     pub fn dispatch_pointer_move(&mut self, x: f32, y: f32) -> Option<NodeId> {
+        if let Some((fid, anchor)) = self.text_drag {
+            let local = self.window_to_node_local(fid, x, y);
+            if let (Some([lx, ly]), Some(node)) = (local, self.nodes.get_mut(fid))
+                && let NodeKind::TextInput(ref mut input) = node.kind
+                && let Some(hit) = input.hit_index(lx, ly)
+                && hit != input.caret_index
+            {
+                input.caret_index = hit;
+                input.selection_anchor = (anchor != hit).then_some(anchor);
+                self.mark_dirty(fid, DirtyFlags::PAINT);
+            }
+        }
         if let Some(captured) = self.captured_node {
+            self.hide_tooltip();
             let mut ev = PointerEvent::new(x, y);
             ev.target_rect = self
                 .nodes
@@ -1472,10 +1841,41 @@ impl Scene {
             }
         }
 
+        self.track_tooltip(x, y);
         new_path.last().copied()
     }
 
     pub fn dispatch_pointer_down(&mut self, x: f32, y: f32, button: PointerButton) -> Option<NodeId> {
+        // No count from the host: a press soon after the last one, at the same spot, adds one.
+        let now = std::time::Instant::now();
+        let count = match self.last_press {
+            Some((at, [px, py], n))
+                if button == PointerButton::Left
+                    && now.duration_since(at) <= std::time::Duration::from_millis(500)
+                    && (px - x).abs() <= 4.0
+                    && (py - y).abs() <= 4.0 =>
+            {
+                n % 3 + 1
+            }
+            _ => 1,
+        };
+        self.dispatch_pointer_down_ex(x, y, button, count, false)
+    }
+
+    /// As `dispatch_pointer_down`, with the host's click count (2 = double click) and whether
+    /// Shift is held (Shift+click extends a text selection).
+    pub fn dispatch_pointer_down_ex(
+        &mut self,
+        x: f32,
+        y: f32,
+        button: PointerButton,
+        click_count: u8,
+        shift: bool,
+    ) -> Option<NodeId> {
+        self.hide_tooltip();
+        if button == PointerButton::Left {
+            self.last_press = Some((std::time::Instant::now(), [x, y], click_count.max(1)));
+        }
         let target = self.captured_node.or_else(|| self.hit_test(x, y));
         let path = if let Some(cap) = self.captured_node {
             vec![cap]
@@ -1490,32 +1890,42 @@ impl Scene {
                     .is_some_and(|n| n.focusable || matches!(n.kind, NodeKind::TextInput(_)))
             });
             self.set_focus(focus_target);
+            self.text_drag = None;
             if let Some(fid) = focus_target {
-                let local = self.window_to_node_local(fid, x, y);
+                let [lx, ly] = self.window_to_node_local(fid, x, y).unwrap_or([0.0, 0.0]);
                 if let Some(node) = self.nodes.get_mut(fid)
                     && let NodeKind::TextInput(ref mut input) = node.kind
                 {
+                    input.last_edit = EditKind::None;
                     if input.text.is_empty() {
                         input.caret_index = 0;
                         input.selection_anchor = None;
-                    } else if let Some(ref laid) = input.cached_layout {
-                        let [lx, ly] = local.unwrap_or([0.0, 0.0]);
-                        let hit_x = lx + if input.multiline { 0.0 } else { input.scroll_offset_x };
-                        if let Some(hit) = laid.hit_test_point(hit_x, ly) {
-                            let new_caret = if input.password_char.is_some() {
-                                let clamped_disp = clamp_to_char_boundary(&laid.text, hit.byte_index);
-                                let scalar_idx = laid.text[..clamped_disp].chars().count();
-                                input
-                                    .text
-                                    .char_indices()
-                                    .nth(scalar_idx)
-                                    .map(|(b, _)| b)
-                                    .unwrap_or(input.text.len())
-                            } else {
-                                clamp_to_char_boundary(&input.text, hit.byte_index)
-                            };
-                            input.caret_index = new_caret;
-                            input.selection_anchor = None;
+                    } else if let Some(hit) = input.hit_index(lx, ly) {
+                        let masked = input.password_char.is_some();
+                        let layout = input.cached_layout.as_ref();
+                        let (hx, hy) = if input.multiline {
+                            (lx, ly + input.scroll_offset_y)
+                        } else {
+                            (lx + input.scroll_offset_x, ly)
+                        };
+                        let range = match click_count {
+                            // A masked or single-line paragraph is the whole text.
+                            n if n >= 3 && (masked || !input.multiline) => Some((0, input.text.len())),
+                            n if n >= 3 => layout.map(|l| l.line_range_at(hx, hy)),
+                            2 if masked => Some((0, input.text.len())),
+                            2 => layout.map(|l| l.word_range_at(hx, hy)),
+                            _ => None,
+                        };
+                        if let Some((start, end)) = range {
+                            input.selection_anchor = Some(clamp_to_char_boundary(&input.text, start));
+                            input.caret_index = clamp_to_char_boundary(&input.text, end);
+                            if input.selection_anchor == Some(input.caret_index) {
+                                input.selection_anchor = None;
+                            }
+                        } else {
+                            input.move_caret(hit, shift);
+                            let anchor = input.selection_anchor.unwrap_or(input.caret_index);
+                            self.text_drag = Some((fid, anchor));
                         }
                     }
                     self.mark_dirty(fid, DirtyFlags::PAINT);
@@ -1556,6 +1966,9 @@ impl Scene {
     }
 
     pub fn dispatch_pointer_up(&mut self, x: f32, y: f32, button: PointerButton) -> Option<NodeId> {
+        if button == PointerButton::Left {
+            self.text_drag = None;
+        }
         let target = self.captured_node.or_else(|| self.hit_test(x, y));
         let path = if let Some(cap) = self.captured_node {
             vec![cap]
@@ -1635,6 +2048,7 @@ impl Scene {
     /// Sign convention: `+dy` scrolls down (increases `ScrollData::offset_y`);
     /// `+dx` scrolls right (increases `ScrollData::offset_x`).
     pub fn dispatch_wheel(&mut self, x: f32, y: f32, dx: f32, dy: f32) -> bool {
+        self.hide_tooltip();
         if !x.is_finite()
             || !y.is_finite()
             || !dx.is_finite()
@@ -1845,6 +2259,7 @@ impl Scene {
         modifiers: Modifiers,
         clipboard: &mut dyn ClipboardBridge,
     ) -> KeyDispatchResult {
+        self.hide_tooltip();
         let ctrl_or_super = modifiers.intersects(Modifiers::CTRL | Modifiers::SUPER)
             && !modifiers.contains(Modifiers::ALT);
         let normalized_key = if ctrl_or_super {
@@ -1927,122 +2342,70 @@ impl Scene {
             input.clamp_indices();
             let shift = modifiers.contains(Modifiers::SHIFT);
 
+            let word_mod = modifiers.contains(Modifiers::CTRL);
+            // Lines as laid out (wrapped ones too); display == text unless masked.
+            let laid_lines = input.multiline && input.password_char.is_none();
+            let mut changed_text = false;
+
             match normalized_key {
-                KeyCode::Left => {
-                    if !shift {
-                        if let Some((s, _)) = input.selection_range() {
-                            input.caret_index = s;
-                            input.selection_anchor = None;
-                        } else {
-                            input.selection_anchor = None;
-                            input.caret_index = prev_char_boundary(&input.text, input.caret_index);
+                KeyCode::Left | KeyCode::Right => {
+                    let right = normalized_key == KeyCode::Right;
+                    let target = match input.selection_range() {
+                        Some((s, e)) if !shift && !word_mod => {
+                            if right {
+                                e
+                            } else {
+                                s
+                            }
                         }
-                    } else {
-                        if input.selection_anchor.is_none() {
-                            input.selection_anchor = Some(input.caret_index);
+                        _ if word_mod && input.password_char.is_some() => {
+                            if right {
+                                input.text.len()
+                            } else {
+                                0
+                            }
                         }
-                        input.caret_index = prev_char_boundary(&input.text, input.caret_index);
-                        if input.selection_anchor == Some(input.caret_index) {
-                            input.selection_anchor = None;
+                        _ if word_mod => {
+                            if right {
+                                next_word_boundary(&input.text, input.caret_index)
+                            } else {
+                                prev_word_boundary(&input.text, input.caret_index)
+                            }
                         }
-                    }
+                        _ => {
+                            if right {
+                                next_char_boundary(&input.text, input.caret_index)
+                            } else {
+                                prev_char_boundary(&input.text, input.caret_index)
+                            }
+                        }
+                    };
+                    input.move_caret(target, shift);
                     handled = true;
                     paint_dirty = true;
                 }
-                KeyCode::Right => {
-                    if !shift {
-                        if let Some((_, e)) = input.selection_range() {
-                            input.caret_index = e;
-                            input.selection_anchor = None;
-                        } else {
-                            input.selection_anchor = None;
-                            input.caret_index = next_char_boundary(&input.text, input.caret_index);
+                KeyCode::Up | KeyCode::Down if input.multiline => {
+                    let dir = if normalized_key == KeyCode::Up { -1 } else { 1 };
+                    let target = match input.cached_layout.as_ref() {
+                        Some(l) if laid_lines && l.text == input.text => {
+                            l.move_lines(input.caret_index, dir)
                         }
-                    } else {
-                        if input.selection_anchor.is_none() {
-                            input.selection_anchor = Some(input.caret_index);
-                        }
-                        input.caret_index = next_char_boundary(&input.text, input.caret_index);
-                        if input.selection_anchor == Some(input.caret_index) {
-                            input.selection_anchor = None;
-                        }
-                    }
+                        _ => move_caret_vertical(&input.text, input.caret_index, dir),
+                    };
+                    input.move_caret(target, shift);
                     handled = true;
                     paint_dirty = true;
                 }
-                KeyCode::Up if input.multiline => {
-                    let target = move_caret_vertical(&input.text, input.caret_index, -1);
-                    if shift {
-                        if input.selection_anchor.is_none() {
-                            input.selection_anchor = Some(input.caret_index);
-                        }
-                        input.caret_index = target;
-                        if input.selection_anchor == Some(input.caret_index) {
-                            input.selection_anchor = None;
-                        }
-                    } else {
-                        input.selection_anchor = None;
-                        input.caret_index = target;
-                    }
-                    handled = true;
-                    paint_dirty = true;
-                }
-                KeyCode::Down if input.multiline => {
-                    let target = move_caret_vertical(&input.text, input.caret_index, 1);
-                    if shift {
-                        if input.selection_anchor.is_none() {
-                            input.selection_anchor = Some(input.caret_index);
-                        }
-                        input.caret_index = target;
-                        if input.selection_anchor == Some(input.caret_index) {
-                            input.selection_anchor = None;
-                        }
-                    } else {
-                        input.selection_anchor = None;
-                        input.caret_index = target;
-                    }
-                    handled = true;
-                    paint_dirty = true;
-                }
-                KeyCode::Home => {
-                    let target = if input.multiline {
+                KeyCode::Home | KeyCode::End => {
+                    let home = normalized_key == KeyCode::Home;
+                    let target = if !input.multiline || word_mod {
+                        if home { 0 } else { input.text.len() }
+                    } else if home {
                         line_start(&input.text, input.caret_index)
                     } else {
-                        0
-                    };
-                    if shift {
-                        if input.selection_anchor.is_none() {
-                            input.selection_anchor = Some(input.caret_index);
-                        }
-                        input.caret_index = target;
-                        if input.selection_anchor == Some(input.caret_index) {
-                            input.selection_anchor = None;
-                        }
-                    } else {
-                        input.selection_anchor = None;
-                        input.caret_index = target;
-                    }
-                    handled = true;
-                    paint_dirty = true;
-                }
-                KeyCode::End => {
-                    let target = if input.multiline {
                         line_end(&input.text, input.caret_index)
-                    } else {
-                        input.text.len()
                     };
-                    if shift {
-                        if input.selection_anchor.is_none() {
-                            input.selection_anchor = Some(input.caret_index);
-                        }
-                        input.caret_index = target;
-                        if input.selection_anchor == Some(input.caret_index) {
-                            input.selection_anchor = None;
-                        }
-                    } else {
-                        input.selection_anchor = None;
-                        input.caret_index = target;
-                    }
+                    input.move_caret(target, shift);
                     handled = true;
                     paint_dirty = true;
                 }
@@ -2052,7 +2415,27 @@ impl Scene {
                     handled = true;
                     paint_dirty = true;
                 }
+                KeyCode::Z if ctrl_or_super && shift => {
+                    changed_text = input.redo();
+                    handled = true;
+                }
+                KeyCode::Z if ctrl_or_super => {
+                    changed_text = input.undo();
+                    handled = true;
+                }
+                KeyCode::Y if ctrl_or_super => {
+                    changed_text = input.redo();
+                    handled = true;
+                }
                 KeyCode::C if ctrl_or_super => {
+                    if input.password_char.is_none()
+                        && let Some(sel) = input.selected_text()
+                    {
+                        clipboard.set_text(sel);
+                    }
+                    handled = true;
+                }
+                KeyCode::Insert if word_mod && !shift => {
                     if input.password_char.is_none()
                         && let Some(sel) = input.selected_text()
                     {
@@ -2065,72 +2448,48 @@ impl Scene {
                         && let Some(sel) = input.selected_text().map(str::to_string)
                     {
                         clipboard.set_text(&sel);
-                        if input.delete_selection() {
-                            text_changed = true;
-                            layout_dirty = true;
-                            paint_dirty = true;
-                            text_snapshot = input.text.clone();
-                            on_change_cb = node.handlers.on_change.clone();
-                        }
+                        changed_text = input.edit(EditKind::None, TextInputState::delete_selection);
                     }
                     handled = true;
                 }
                 KeyCode::V if ctrl_or_super => {
                     if let Some(pasted) = clipboard.get_text() {
                         let sanitized = sanitize_text_for_input(&pasted, input.multiline);
-                        if !sanitized.is_empty() && input.insert_text(&sanitized) {
-                            text_changed = true;
-                            layout_dirty = true;
-                            paint_dirty = true;
-                            text_snapshot = input.text.clone();
-                            on_change_cb = node.handlers.on_change.clone();
-                        }
+                        changed_text = !sanitized.is_empty()
+                            && input.edit(EditKind::None, |i| i.insert_text(&sanitized));
+                    }
+                    handled = true;
+                }
+                KeyCode::Insert if shift => {
+                    if let Some(pasted) = clipboard.get_text() {
+                        let sanitized = sanitize_text_for_input(&pasted, input.multiline);
+                        changed_text = !sanitized.is_empty()
+                            && input.edit(EditKind::None, |i| i.insert_text(&sanitized));
                     }
                     handled = true;
                 }
                 KeyCode::Backspace => {
-                    if input.selection_range().is_some() {
-                        if input.delete_selection() {
-                            text_changed = true;
-                            layout_dirty = true;
-                            paint_dirty = true;
-                            text_snapshot = input.text.clone();
-                            on_change_cb = node.handlers.on_change.clone();
-                        }
-                    } else if input.caret_index > 0 {
-                        let prev = prev_char_boundary(&input.text, input.caret_index);
-                        input.text.drain(prev..input.caret_index);
-                        input.caret_index = prev;
-                        input.selection_anchor = None;
-                        input.cached_layout = None;
-                        text_changed = true;
-                        layout_dirty = true;
-                        paint_dirty = true;
-                        text_snapshot = input.text.clone();
-                        on_change_cb = node.handlers.on_change.clone();
-                    }
+                    let start = if word_mod && input.password_char.is_none() {
+                        prev_word_boundary(&input.text, input.caret_index)
+                    } else if word_mod {
+                        0
+                    } else {
+                        prev_char_boundary(&input.text, input.caret_index)
+                    };
+                    let end = input.caret_index;
+                    changed_text = input.delete_range_or_selection(start, end);
                     handled = true;
                 }
                 KeyCode::Delete => {
-                    if input.selection_range().is_some() {
-                        if input.delete_selection() {
-                            text_changed = true;
-                            layout_dirty = true;
-                            paint_dirty = true;
-                            text_snapshot = input.text.clone();
-                            on_change_cb = node.handlers.on_change.clone();
-                        }
-                    } else if input.caret_index < input.text.len() {
-                        let next = next_char_boundary(&input.text, input.caret_index);
-                        input.text.drain(input.caret_index..next);
-                        input.selection_anchor = None;
-                        input.cached_layout = None;
-                        text_changed = true;
-                        layout_dirty = true;
-                        paint_dirty = true;
-                        text_snapshot = input.text.clone();
-                        on_change_cb = node.handlers.on_change.clone();
-                    }
+                    let start = input.caret_index;
+                    let end = if word_mod && input.password_char.is_none() {
+                        next_word_boundary(&input.text, input.caret_index)
+                    } else if word_mod {
+                        input.text.len()
+                    } else {
+                        next_char_boundary(&input.text, input.caret_index)
+                    };
+                    changed_text = input.delete_range_or_selection(start, end);
                     handled = true;
                 }
                 KeyCode::Enter => {
@@ -2141,12 +2500,8 @@ impl Scene {
                         submitted = true;
                         text_snapshot = input.text.clone();
                         on_submit_cb = node.handlers.on_submit.clone();
-                    } else if input.insert_text("\n") {
-                        text_changed = true;
-                        layout_dirty = true;
-                        paint_dirty = true;
-                        text_snapshot = input.text.clone();
-                        on_change_cb = node.handlers.on_change.clone();
+                    } else {
+                        changed_text = input.edit(EditKind::None, |i| i.insert_text("\n"));
                     }
                     handled = true;
                 }
@@ -2156,6 +2511,14 @@ impl Scene {
                     on_escape_cb = node.handlers.on_escape.clone();
                 }
                 _ => {}
+            }
+            if changed_text {
+                input.cached_layout = None;
+                text_changed = true;
+                layout_dirty = true;
+                paint_dirty = true;
+                text_snapshot = input.text.clone();
+                on_change_cb = node.handlers.on_change.clone();
             }
         }
 
@@ -2223,7 +2586,7 @@ impl Scene {
             if sanitized.is_empty() {
                 return false;
             }
-            if input.insert_text(&sanitized) {
+            if input.edit(EditKind::Typing, |i| i.insert_text(&sanitized)) {
                 changed = true;
                 text_snapshot = input.text.clone();
                 on_change_cb = node.handlers.on_change.clone();
@@ -2393,7 +2756,11 @@ fn measure_leaf_node(
     });
     match &mut node.kind {
         NodeKind::Text(data) => {
-            let (w, h) = text_engine.measure_text(&data.text, &data.style, max_width);
+            let (w, h) = if data.verbatim {
+                text_engine.measure_text_verbatim(&data.text, &data.style, max_width)
+            } else {
+                text_engine.measure_text(&data.text, &data.style, max_width)
+            };
             taffy::Size {
                 width: w.ceil(),
                 height: h.ceil(),
@@ -2409,7 +2776,7 @@ fn measure_leaf_node(
                 font_size: *size,
                 ..TextStyle::default()
             };
-            let (w, h) = text_engine.measure_text(&s, &style, None);
+            let (w, h) = text_engine.measure_text_verbatim(&s, &style, None);
             taffy::Size {
                 width: w.ceil().max(*size),
                 height: h.ceil().max(*size),
@@ -2421,17 +2788,14 @@ fn measure_leaf_node(
         },
         NodeKind::Custom(ctrl) => ctrl.measure(known_dimensions, available, text_engine),
         NodeKind::TextInput(input) => {
-            let sample: Cow<'_, str> = if input.text.is_empty() {
-                if input.placeholder.is_empty() {
-                    Cow::Borrowed("M")
-                } else {
-                    Cow::Borrowed(&input.placeholder)
-                }
-            } else {
-                input.display_string()
-            };
             let effective_max_w = if input.multiline { max_width } else { None };
-            let (w, h) = text_engine.measure_text(&sample, &input.style, effective_max_w);
+            // The placeholder is UI text (translated); typed text is shown as typed.
+            let (w, h) = if input.text.is_empty() {
+                let sample = if input.placeholder.is_empty() { "M" } else { &input.placeholder };
+                text_engine.measure_text(sample, &input.style, effective_max_w)
+            } else {
+                text_engine.measure_text_verbatim(&input.display_string(), &input.style, effective_max_w)
+            };
             taffy::Size {
                 width: w.ceil(),
                 height: h.ceil().max(input.style.font_size * 1.3),
@@ -2441,8 +2805,20 @@ fn measure_leaf_node(
     }
 }
 
-fn offset_clip_shape(clip: ClipShape, dx: f32, dy: f32) -> ClipShape {
-    match clip {
+/// True when laying `laid` out again at `width` gives the same glyphs: one start-aligned
+/// left-to-right line, not trimmed, that fits with room to spare. A flex label changes width on
+/// every frame of the notch's spring, and shaping it each time cost more than drawing it.
+fn same_layout_at_width(laid: &TextLayout, style: &TextStyle, width: f32) -> bool {
+    style.align == crate::text::TextAlign::Start
+        && style.max_lines != Some(0)
+        && !laid.trimmed
+        && laid.line_count <= 1
+        && !laid.is_rtl()
+        && laid.width + 0.5 <= width
+}
+
+fn offset_clip_shape(clip: &ClipShape, dx: f32, dy: f32) -> ClipShape {
+    match *clip {
         ClipShape::Rect(r) => ClipShape::Rect(Rect::new(r.x + dx, r.y + dy, r.width, r.height)),
         ClipShape::RoundedRect { rect, radii } => ClipShape::RoundedRect {
             rect: Rect::new(rect.x + dx, rect.y + dy, rect.width, rect.height),
@@ -2456,7 +2832,7 @@ fn offset_clip_shape(clip: ClipShape, dx: f32, dy: f32) -> ClipShape {
             r,
             ear,
         },
-        ClipShape::Path(path) => ClipShape::Path(offset_vector_path(&path, dx, dy)),
+        ClipShape::Path(ref path) => ClipShape::Path(offset_vector_path(path, dx, dy)),
     }
 }
 
@@ -2546,6 +2922,54 @@ fn next_char_boundary(s: &str, idx: usize) -> usize {
     i
 }
 
+/// Ctrl+Left / Ctrl+Backspace: back over spaces, then over the word before them.
+fn prev_word_boundary(s: &str, idx: usize) -> usize {
+    let c = clamp_to_char_boundary(s, idx);
+    let mut chars = s[..c].char_indices().rev().peekable();
+    let mut pos = c;
+    while let Some(&(i, ch)) = chars.peek() {
+        if !ch.is_whitespace() {
+            break;
+        }
+        pos = i;
+        chars.next();
+    }
+    let word = chars.peek().is_some_and(|&(_, ch)| is_word_char(ch));
+    while let Some(&(i, ch)) = chars.peek() {
+        if ch.is_whitespace() || is_word_char(ch) != word {
+            break;
+        }
+        pos = i;
+        chars.next();
+    }
+    pos
+}
+
+/// Ctrl+Right / Ctrl+Delete: over the rest of this word, then the spaces after it.
+fn next_word_boundary(s: &str, idx: usize) -> usize {
+    let c = clamp_to_char_boundary(s, idx);
+    let mut it = s[c..].char_indices().peekable();
+    if let Some(&(_, first)) = it.peek()
+        && !first.is_whitespace()
+    {
+        let word = is_word_char(first);
+        while it
+            .peek()
+            .is_some_and(|&(_, ch)| !ch.is_whitespace() && is_word_char(ch) == word)
+        {
+            it.next();
+        }
+    }
+    while it.peek().is_some_and(|&(_, ch)| ch.is_whitespace()) {
+        it.next();
+    }
+    it.peek().map_or(s.len(), |&(i, _)| c + i)
+}
+
+fn is_word_char(ch: char) -> bool {
+    ch.is_alphanumeric() || ch == '_'
+}
+
 fn line_start(s: &str, idx: usize) -> usize {
     let c = clamp_to_char_boundary(s, idx);
     s[..c].rfind('\n').map(|pos| pos + 1).unwrap_or(0)
@@ -2620,13 +3044,61 @@ fn measure_prefix_width(text_engine: &mut TextEngine, prefix: &str, style: &Text
     if prefix.is_empty() {
         return 0.0;
     }
-    let (base_w, _) = text_engine.measure_text(prefix, style, None);
+    let (base_w, _) = text_engine.measure_text_verbatim(prefix, style, None);
     let trailing_spaces = prefix.bytes().rev().take_while(|&b| b == b' ').count();
     if trailing_spaces == 0 {
         return base_w;
     }
-    let space_adv = (text_engine.measure_text("a b", style, None).0
-        - text_engine.measure_text("ab", style, None).0)
+    let space_adv = (text_engine.measure_text_verbatim("a b", style, None).0
+        - text_engine.measure_text_verbatim("ab", style, None).0)
         .max(0.0);
     base_w + space_adv * (trailing_spaces as f32)
+}
+
+#[cfg(test)]
+mod tooltip_tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn a_tooltip_shows_after_the_pointer_rested_and_goes_on_leave_and_click() {
+        let mut scene = Scene::new();
+        let mut text = TextEngine::new(false);
+        let boxed = |w: f32| Style {
+            size: taffy::Size {
+                width: length(w),
+                height: length(40.0),
+            },
+            ..Default::default()
+        };
+        let plain = NodeKind::Container {
+            bg: None,
+            border: None,
+            radii: [0.0; 4],
+            shadow: None,
+        };
+        let with_tip = scene.add_node(scene.root, boxed(100.0), plain);
+        scene.set_tooltip(with_tip, Some("Safety number verified"));
+        scene.layout(400.0, 200.0, &mut text);
+
+        scene.dispatch_pointer_move(20.0, 20.0);
+        assert!(scene.tooltip_waiting());
+        assert_eq!(scene.shown_tooltip(), None, "it waits for the pointer to rest");
+        assert!(!scene.show_due_tooltip(Duration::from_secs(3600)));
+        assert!(scene.show_due_tooltip(Duration::ZERO));
+        assert_eq!(scene.shown_tooltip(), Some("Safety number verified"));
+        scene.set_tooltip(with_tip, Some("Safety number verified"));
+        assert!(scene.shown_tooltip().is_some(), "set again with the same text, it stays");
+        let drawn = scene.paint(&mut text).commands.len();
+
+        scene.dispatch_pointer_move(300.0, 150.0);
+        assert_eq!(scene.shown_tooltip(), None, "gone once the pointer left the node");
+        assert!(!scene.tooltip_waiting());
+        assert!(scene.paint(&mut text).commands.len() < drawn);
+
+        scene.dispatch_pointer_move(20.0, 20.0);
+        assert!(scene.show_due_tooltip(Duration::ZERO));
+        scene.dispatch_pointer_down(20.0, 20.0, PointerButton::Left);
+        assert_eq!(scene.shown_tooltip(), None, "a click takes it away");
+    }
 }

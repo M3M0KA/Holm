@@ -43,6 +43,7 @@ pub mod timers {
     pub const TIMER_WEATHER_SUGGEST_220MS: u64 = 23;
     pub const TIMER_HOTKEY_FADE_15MS: u64 = 24;
     pub const TIMER_HUB_TOTP_1S: u64 = 25;
+    pub const TIMER_AI_SPIN_33MS: u64 = 26;
 }
 
 /// The 15 notch states ordered from lowest to highest display priority (`NotchWindow.cs:28, 296-310`).
@@ -621,6 +622,12 @@ pub trait SharingHooks: Send + Sync {
     }
     fn set_hub_active(&mut self, _active: bool, _now_ms: u64) {}
     fn on_hub_page_shown(&mut self, _key: &str) {}
+    /// Re-render the shown friends page's lists in place (never rebuild it).
+    fn refresh_hub_social_page(&mut self) {}
+    /// Our own friends public key, for the sidebar card's dev/admin rank.
+    fn my_public_key(&self) -> Option<String> {
+        None
+    }
     fn on_hub_closed(&mut self) {}
     fn has_profile_draft_changes(&self) -> bool {
         false
@@ -647,6 +654,12 @@ pub trait SharingHooks: Send + Sync {
     fn stop_phone_share(&mut self) {}
     fn beam_text(&mut self, _text: &str) {}
     fn on_tick(&mut self, _now_ms: u64) {}
+    /// `on_tick` has a deadline to check, so the loop wakes each second for it.
+    fn needs_tick(&self) -> bool {
+        false
+    }
+    /// The notch is hidden (by choice or for fullscreen): calls are declined, nobody sees them ring.
+    fn set_notch_hidden(&mut self, _hidden: bool) {}
     fn step_hub_scene(
         &mut self,
         _scene: &mut Scene,
@@ -727,6 +740,10 @@ pub trait StreamHooks: Send + Sync {
     fn start_stream_to_friend(&mut self, _friend_key: &str) {}
     fn respond_stream_offer(&mut self, _friend_key: &str, _accept: bool) {}
     fn on_tick(&mut self, _now_s: f64) {}
+    /// `on_tick` has a deadline to check, so the loop wakes each second for it.
+    fn needs_tick(&self) -> bool {
+        false
+    }
     fn set_capture_area(&mut self, _x: i32, _y: i32, _w: i32, _h: i32) {}
     fn configure_capture_exclusion(&mut self, _windows: &[holm_platform::NativeWindow]) -> bool {
         false
@@ -748,6 +765,8 @@ pub struct AppState {
     pub typing_untouched: bool,
     pub menu_open: bool,
     pub mini: bool,
+    /// File pickers that are open; their answers come as `HostEvent::FilesPicked`.
+    pub file_picks: crate::host::FilePicks,
 }
 
 impl AppState {
@@ -777,6 +796,7 @@ impl AppState {
             typing_untouched: false,
             menu_open: false,
             mini: false,
+            file_picks: crate::host::FilePicks::default(),
         }
     }
 

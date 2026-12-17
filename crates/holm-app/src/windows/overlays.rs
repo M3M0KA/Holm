@@ -1,5 +1,5 @@
 //! Overlay windows: `ColorPickerWindow`, `StreamViewerWindow`, `StreamBadgeWindow`,
-//! bounded JPEG frame decoding (`MAX_SIDE = 8192`, `DEFAULT_MAX_PIXELS = 33_554_432`),
+//! bounded JPEG frame decoding (`MAX_SIDE = 2560`, `DEFAULT_MAX_PIXELS = 4_194_304`),
 //! and under-notch `StreamBadge` positioning (`ColorPickerWindow.cs`, `StreamWindows.cs`).
 
 use std::io::Cursor;
@@ -367,7 +367,7 @@ impl ColorPickerWindow {
                 self.move_to(engine, pos_x, pos_y);
                 self.finish(true);
             }
-            PointerButton::Middle => {}
+            PointerButton::Middle | PointerButton::Back => {}
         }
     }
 
@@ -542,8 +542,10 @@ fn bgra_to_opaque_rgba(bgra: &[u8]) -> Vec<u8> {
 
 // ─── StreamViewerWindow ──────────────────────────────────────────────────────
 
-pub const MAX_STREAM_SIDE: u32 = 8192;
-pub const DEFAULT_MAX_STREAM_PIXELS: u64 = 33_554_432;
+/// A picture bigger than this on a side (or total pixel budget) isn't shown: prevents pixel-bomb OOMs.
+pub const MAX_STREAM_SIDE: u32 = 2560;
+/// 4.19 MP (~16 MB RGBA) cap per decoded frame.
+pub const DEFAULT_MAX_STREAM_PIXELS: u64 = 4_194_304;
 
 #[derive(Debug, Clone)]
 pub struct DecodedStreamFrame {
@@ -552,8 +554,8 @@ pub struct DecodedStreamFrame {
     pub rgba_premul: Vec<u8>,
 }
 
-/// Validates dimensions before decoding, enforcing `MAX_STREAM_SIDE = 8192`
-/// and `DEFAULT_MAX_STREAM_PIXELS = 33_554_432`.
+/// Validates dimensions before decoding, enforcing `MAX_STREAM_SIDE = 2560`
+/// and `DEFAULT_MAX_STREAM_PIXELS = 4_194_304`.
 pub fn decode_bounded_jpeg(bytes: &[u8]) -> Result<DecodedStreamFrame, String> {
     if bytes.is_empty() {
         return Err("empty frame".to_string());
@@ -933,7 +935,7 @@ impl StreamViewerWindow {
                     shadow: None,
                 },
             );
-            let add_bar_btn = |sc: &mut Scene, glyph: char, ev_val: StreamViewerInternal| {
+            let add_bar_btn = |sc: &mut Scene, glyph: char, tip: &str, ev_val: StreamViewerInternal| {
                 let over = Arc::new(AtomicBool::new(false));
                 let bg = HoverPillBg {
                     rest: None,
@@ -973,6 +975,7 @@ impl StreamViewerWindow {
                 if let Some(n) = sc.nodes.get_mut(ic) {
                     n.handlers.transparent_to_hit = true;
                 }
+                sc.set_tooltip(btn, Some(tip));
                 let q = Arc::clone(&internal_events);
                 let o_enter = Arc::clone(&over);
                 let o_exit = Arc::clone(&over);
@@ -995,8 +998,8 @@ impl StreamViewerWindow {
                     }));
                 }
             };
-            add_bar_btn(scene, '\u{E740}', StreamViewerInternal::FullscreenClick);
-            add_bar_btn(scene, '\u{E711}', StreamViewerInternal::CloseClick);
+            add_bar_btn(scene, '\u{E740}', "Full screen (double-click)", StreamViewerInternal::FullscreenClick);
+            add_bar_btn(scene, '\u{E711}', "Stop watching (Esc)", StreamViewerInternal::CloseClick);
 
             let stage = scene.add_node(
                 root,
@@ -1612,6 +1615,8 @@ impl StreamBadgeWindow {
                         .push(StreamBadgeAction::StopStream);
                 }));
             }
+            // The whole badge names who watches (C# `ShowViewers`).
+            scene.set_tooltip(root, Some(&tooltip_text));
 
             (reconnect_dot_node, who_node)
         };
@@ -1650,6 +1655,8 @@ impl StreamBadgeWindow {
         if let Some(scene) = engine.scene_mut(SurfaceRole::StreamBadge) {
             scene.set_text(self.who_node, text);
             scene.set_visible(self.reconnect_dot_node, reconnecting);
+            let root = scene.root;
+            scene.set_tooltip(root, Some(&self.tooltip_text));
         }
     }
 

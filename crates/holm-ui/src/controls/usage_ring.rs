@@ -200,6 +200,31 @@ impl AiMarks {
                 let tex = textures.and_then(|t| t.copilot);
                 paint_ai_tile(bounds, tex, false, list);
             }
+            LocalAiTool::Cursor => {
+                // A plain isometric cube, its top face filled (`AiMarks.Cube`, no brand artwork).
+                let ink = Brush::Solid(color.unwrap_or(Color32::WHITE));
+                list.push(DisplayCommand::PushLayer {
+                    opacity: 1.0,
+                    transform: Affine2D::translate(bounds.x, bounds.y)
+                        * Affine2D::scale(bounds.width / 24.0, bounds.height / 24.0),
+                });
+                list.push(DisplayCommand::FillPath {
+                    path: svg_path_to_vector_path("M12,2.5 L20.5,7.25 L12,12 L3.5,7.25 Z"),
+                    brush: ink.clone(),
+                    even_odd: false,
+                });
+                list.push(DisplayCommand::StrokePath {
+                    path: svg_path_to_vector_path(
+                        "M12,2.5 L20.5,7.25 L20.5,16.75 L12,21.5 L3.5,16.75 L3.5,7.25 Z M3.5,7.25 L12,12 L20.5,7.25 M12,12 L12,21.5",
+                    ),
+                    brush: ink,
+                    width: 1.9,
+                    cap: LineCap::Round,
+                    join: LineJoin::Round,
+                    glow: None,
+                });
+                list.push(DisplayCommand::PopLayer);
+            }
             LocalAiTool::Pi => {
                 let ink = color.unwrap_or(Color32::WHITE);
                 if let Some(engine) = text {
@@ -409,8 +434,9 @@ impl UsageRing {
             LocalAiTool::Codex => "Codex",
             LocalAiTool::GeminiCli => "Gemini CLI",
             LocalAiTool::Antigravity => "Antigravity",
-            LocalAiTool::GitHubCopilot => "GitHub Copilot CLI",
+            LocalAiTool::GitHubCopilot => "GitHub Copilot",
             LocalAiTool::Pi => "Pi",
+            LocalAiTool::Cursor => "Cursor",
         }
     }
 
@@ -639,13 +665,15 @@ impl CustomControl for UsageRing {
         UsageRing::paint_with_text(self, bounds, list, Some(text));
     }
 
+    // The owner steps the spin from a ~30 fps timer: as a frame source it kept the whole
+    // window at 60 fps for as long as an agent worked.
     fn needs_frames(&self) -> bool {
-        self.is_spinning()
+        false
     }
 }
 
-/// Parses an SVG path data string (`M/m`, `L/l`, `H/h`, `V/v`, `C/c`, `Q/q`, `A/a`, `Z/z`)
-/// into a `VectorPath`.
+/// Parses an SVG path data string (`M/m`, `L/l`, `H/h`, `V/v`, `C/c`, `S/s`, `Q/q`, `T/t`,
+/// `A/a`, `Z/z`) into a `VectorPath`.
 pub fn svg_path_to_vector_path(d: &str) -> VectorPath {
     let bytes = d.as_bytes();
     let mut i = 0usize;
@@ -653,6 +681,9 @@ pub fn svg_path_to_vector_path(d: &str) -> VectorPath {
     let mut cur = [0.0f32, 0.0f32];
     let mut start = [0.0f32, 0.0f32];
     let mut cmd = b'M';
+    // The last control point of a cubic or quadratic segment, which `S` and `T` mirror.
+    let mut last_cubic: Option<[f32; 2]> = None;
+    let mut last_quad: Option<[f32; 2]> = None;
 
     let skip_sep = |idx: &mut usize| {
         while *idx < bytes.len()
@@ -736,10 +767,13 @@ pub fn svg_path_to_vector_path(d: &str) -> VectorPath {
             if cmd == b'Z' || cmd == b'z' {
                 pb.close();
                 cur = start;
+                (last_cubic, last_quad) = (None, None);
                 continue;
             }
         }
 
+        let (prev_cubic, prev_quad) = (last_cubic.take(), last_quad.take());
+        let mirror = |c: Option<[f32; 2]>, at: [f32; 2]| c.map_or(at, |c| [2.0 * at[0] - c[0], 2.0 * at[1] - c[1]]);
         match cmd {
             b'M' | b'm' => {
                 let Some(x) = parse_num(&mut i) else { break };
@@ -800,6 +834,25 @@ pub fn svg_path_to_vector_path(d: &str) -> VectorPath {
                 };
                 pb.cubic_to(c1, c2, end);
                 cur = end;
+                last_cubic = Some(c2);
+            }
+            b'S' | b's' => {
+                let (Some(x2), Some(y2), Some(x), Some(y)) = (
+                    parse_num(&mut i),
+                    parse_num(&mut i),
+                    parse_num(&mut i),
+                    parse_num(&mut i),
+                ) else {
+                    break;
+                };
+                let (c2, end) = if cmd == b's' {
+                    ([cur[0] + x2, cur[1] + y2], [cur[0] + x, cur[1] + y])
+                } else {
+                    ([x2, y2], [x, y])
+                };
+                pb.cubic_to(mirror(prev_cubic, cur), c2, end);
+                cur = end;
+                last_cubic = Some(c2);
             }
             b'Q' | b'q' => {
                 let (Some(cx), Some(cy), Some(x), Some(y)) = (
@@ -817,6 +870,17 @@ pub fn svg_path_to_vector_path(d: &str) -> VectorPath {
                 };
                 pb.quad_to(c, end);
                 cur = end;
+                last_quad = Some(c);
+            }
+            b'T' | b't' => {
+                let (Some(x), Some(y)) = (parse_num(&mut i), parse_num(&mut i)) else {
+                    break;
+                };
+                let end = if cmd == b't' { [cur[0] + x, cur[1] + y] } else { [x, y] };
+                let c = mirror(prev_quad, cur);
+                pb.quad_to(c, end);
+                cur = end;
+                last_quad = Some(c);
             }
             b'A' | b'a' => {
                 let (Some(rx), Some(ry), Some(rot), Some(large), Some(sweep), Some(x), Some(y)) = (

@@ -851,7 +851,7 @@ checksum = "7f24254aa9a54b5c858eaee2f5bccdb46aaf0e486a595ed5fd8f86ba55232a70"
 
 [[package]]
 name = "holm-app"
-version = "2.9.2"
+version = "2.10.0"
 dependencies = [
  "base64",
  "holm-core",
@@ -883,12 +883,14 @@ dependencies = [
  "windows-sys 0.61.2",
  "winresource",
  "x11rb",
+ "xkbcommon-dl",
+ "xkeysym",
  "zbus",
 ]
 
 [[package]]
 name = "holm-core"
-version = "2.9.2"
+version = "2.10.0"
 dependencies = [
  "aws-lc-rs",
  "base64",
@@ -897,6 +899,7 @@ dependencies = [
  "http-body",
  "httparse",
  "jiff",
+ "libloading",
  "rand",
  "reqwest",
  "rustls",
@@ -919,7 +922,7 @@ dependencies = [
 
 [[package]]
 name = "holm-gif"
-version = "2.9.2"
+version = "2.10.0"
 dependencies = [
  "bytes",
  "holm-core",
@@ -935,7 +938,7 @@ dependencies = [
 
 [[package]]
 name = "holm-platform"
-version = "2.9.2"
+version = "2.10.0"
 dependencies = [
  "aws-lc-rs",
  "jiff",
@@ -945,7 +948,7 @@ dependencies = [
 
 [[package]]
 name = "holm-platform-linux"
-version = "2.9.2"
+version = "2.10.0"
 dependencies = [
  "base64",
  "holm-core",
@@ -970,7 +973,7 @@ dependencies = [
 
 [[package]]
 name = "holm-platform-windows"
-version = "2.9.2"
+version = "2.10.0"
 dependencies = [
  "holm-core",
  "holm-platform",
@@ -988,7 +991,7 @@ dependencies = [
 
 [[package]]
 name = "holm-tests"
-version = "2.9.2"
+version = "2.10.0"
 dependencies = [
  "aws-lc-rs",
  "base64",
@@ -1023,7 +1026,7 @@ dependencies = [
 
 [[package]]
 name = "holm-ui"
-version = "2.9.2"
+version = "2.10.0"
 dependencies = [
  "bitflags",
  "bytemuck",
@@ -3713,6 +3716,25 @@ name = "x11rb-protocol"
 version = "0.13.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ea6fc2961e4ef194dcbfe56bb845534d0dc8098940c7e5c012a258bfec6701bd"
+
+[[package]]
+name = "xkbcommon-dl"
+version = "0.4.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d039de8032a9a8856a6be89cea3e5d12fdd82306ab7c94d74e6deab2460651c5"
+dependencies = [
+ "bitflags",
+ "dlib",
+ "log",
+ "once_cell",
+ "xkeysym",
+]
+
+[[package]]
+name = "xkeysym"
+version = "0.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b9cc00251562a284751c9973bace760d86c0276c471b4be569fe6b068ee97a56"
 
 [[package]]
 name = "xml-rs"

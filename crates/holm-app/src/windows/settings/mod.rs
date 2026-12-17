@@ -14,9 +14,11 @@ pub mod updates_page;
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use holm_core::design::Designs;
 use holm_core::layout::HomeLayout;
+use holm_core::security::SecurityGuards;
 use holm_core::settings::AppSettings;
 use holm_core::settings_lock::SettingsLock;
 use holm_core::totp::TotpStore;
@@ -26,8 +28,9 @@ use holm_ui::display_list::{BoxShadow, Brush, Color32};
 use holm_ui::text::{TextAlign, TextStyle, TextTrimming};
 use holm_ui::{
     AeroScenery, BorderStyle, CursorKind, DesignDetail, DirtyFlags, DotMatrix, DotTextBlock,
-    HubTheme, KeyCode, Look, Modifiers, NodeId, NodeKind, PointerButton, PrismGlass, Scene,
-    ScrollData, SurfaceRole, TextInputState, TextNodeData, UiEngine,
+    HubTheme, KeyCode, Look, Modifiers, NodeId, NodeKind, NodeTransform, PointerButton, PrismGlass,
+    SantaHat, Scene, ScrollData, Snowfall, SurfaceRole, TextInputState, TextNodeData, UiEngine,
+    WinterScene,
 };
 use taffy::prelude::*;
 
@@ -102,6 +105,8 @@ pub enum HubAction {
     RestartApp,
     AutoUpdatesToggled(bool),
     AvailableUpdateChanged(Option<UpdateRelease>),
+    /// The update is with the installer: Holm closes so it can be replaced and started again.
+    QuitForUpdate,
     AccountSignOut,
     AccountDelete,
     ChooseIdentity { use_account: bool },
@@ -152,6 +157,62 @@ struct NavItemWidget {
     badge_text: NodeId,
 }
 
+/// Wrong settings passwords in a row, and the wait they earn
+/// ([`SecurityGuards::progressive_lockout_delay`]).
+#[derive(Default)]
+struct UnlockThrottle {
+    failures: i32,
+    locked_until: Option<Instant>,
+}
+
+impl UnlockThrottle {
+    /// The whole seconds left to wait, while a wait is on.
+    fn wait_seconds(&self, now: Instant) -> Option<u64> {
+        let left = self.locked_until?.checked_duration_since(now)?;
+        (left > Duration::ZERO).then(|| (left.as_secs_f64().ceil() as u64).max(1))
+    }
+
+    fn succeeded(&mut self) {
+        *self = Self::default();
+    }
+
+    /// Counts a wrong password; the seconds to wait when that starts a wait.
+    fn failed(&mut self, now: Instant) -> Option<u64> {
+        self.failures += 1;
+        let delay = SecurityGuards::progressive_lockout_delay(self.failures);
+        (delay > Duration::ZERO).then(|| {
+            self.locked_until = Some(now + delay);
+            delay.as_secs()
+        })
+    }
+}
+
+/// One for the app, as in the C# app: closing and reopening the window does not start over.
+static UNLOCK_THROTTLE: Mutex<UnlockThrottle> = Mutex::new(UnlockThrottle {
+    failures: 0,
+    locked_until: None,
+});
+
+/// Counts one checked password; the seconds to wait when a wrong one starts a wait. Called where
+/// the password is checked, not where the answer is shown: a window closed before the answer
+/// came must not make the try free.
+fn count_unlock_try(ok: bool) -> Option<u64> {
+    let mut throttle = UNLOCK_THROTTLE.lock().unwrap_or_else(|e| e.into_inner());
+    if ok {
+        throttle.succeeded();
+        None
+    } else {
+        throttle.failed(Instant::now())
+    }
+}
+
+fn too_many_attempts(seconds: u64) -> String {
+    crate::l10n::L10n::format_str(
+        "Too many attempts. Try again in {0}s.",
+        &[&seconds.to_string()],
+    )
+}
+
 pub struct SettingsWindow {
     pub current_page: String,
     pub surface_node: NodeId,
@@ -161,6 +222,8 @@ pub struct SettingsWindow {
     pub design_page: Option<DesignPageController>,
     pub updates_page: Option<UpdatesPageController>,
     pub profile_page: Option<ProfilePageController>,
+    /// Unapplied profile edits while another page is shown.
+    pub profile_draft: Option<social_shell::ProfileDraft>,
     pub network_page: Option<NetworkPageController>,
     pub language_page: Option<crate::windows::notch::language::LanguagePageController>,
     pub totp_page: Option<totp_settings_page::TotpSettingsController>,
@@ -194,18 +257,28 @@ pub struct SettingsWindow {
     lock_overlay: Option<NodeId>,
     lock_pw_input: Option<NodeId>,
     lock_error_node: Option<NodeId>,
+    /// The answer of a password check that runs on a worker thread.
+    unlock_check: Option<std::sync::mpsc::Receiver<(bool, Option<u64>)>>,
     surface_corners: f32,
     surface_margin: f32,
     me_face_node: NodeId,
     me_face_text_node: NodeId,
+    me_face_image_node: NodeId,
     me_name_node: NodeId,
     me_status_node: NodeId,
+    /// The OS account name: the sidebar card's name until a profile name is set (C# `AccountName`).
+    me_account_name: String,
+    /// The texture of the profile picture and the picture it shows.
+    me_picture: Option<(holm_ui::TextureId, String)>,
     client_size: (f32, f32),
     last_header_click_s: f64,
     last_totp_unix_s: i64,
     totp_store: Option<std::sync::Arc<holm_core::totp::TotpStore>>,
     events: Arc<Mutex<Vec<HubInternalEvent>>>,
     pending_actions: Vec<HubAction>,
+    brand_hat: NodeId,
+    winter_fx: Snowfall,
+    winter_fx_node: NodeId,
 }
 
 impl SettingsWindow {
@@ -247,11 +320,28 @@ impl SettingsWindow {
     ) -> Self {
         let look = Look::from_settings(settings);
         let theme = HubTheme::from_look(look.clone());
-        let geom = theme.settings_shell_geometry(work_height);
+        #[cfg_attr(not(windows), allow(unused_mut))]
+        let mut geom = theme.settings_shell_geometry(work_height);
+        // The Win32 hub is not truly transparent (DWM fills see-through pixels with the white frame
+        // colour), so the card fills the window; Windows 11 rounds it and draws the shadow itself.
+        #[cfg(windows)]
+        {
+            geom.outer_margin = 0.0;
+            geom.shadow = None;
+            if !theme.look.prism {
+                geom.corners = 0.0;
+            }
+        }
         let groups = build_settings_groups(platform);
+        let me_account_name = Some(platform.identity.account_name())
+            .filter(|n| !n.trim().is_empty())
+            .unwrap_or_else(|| "You".to_string());
         let events = Arc::new(Mutex::new(Vec::new()));
         let jelly = JellyController::new();
         JellyController::init_springs(&mut engine.motion);
+        let winter_fx = Snowfall::new(&look)
+            .with_corner_radius(geom.corners)
+            .with_light_inset(70.0);
 
         let initial = initial_page
             .map(normalize_hub_page)
@@ -280,8 +370,11 @@ impl SettingsWindow {
             lock_error_node,
             me_face_node,
             me_face_text_node,
+            me_face_image_node,
             me_name_node,
             me_status_node,
+            brand_hat,
+            winter_fx_node,
         ) = {
             let surf = engine
                 .surfaces
@@ -304,10 +397,12 @@ impl SettingsWindow {
                 root,
                 Style {
                     flex_direction: FlexDirection::Row,
+                    // Grow and stretch instead of 100 % size, so the margin fits inside the window.
                     flex_grow: 1.0,
-                    size: Size {
-                        width: percent(1.0),
-                        height: percent(1.0),
+                    flex_basis: length(0.0),
+                    min_size: Size {
+                        width: length(0.0),
+                        height: length(0.0),
                     },
                     margin: taffy::Rect {
                         left: length(geom.outer_margin),
@@ -544,6 +639,36 @@ impl SettingsWindow {
             if let Some(n) = scene.nodes.get_mut(pill) {
                 n.handlers.transparent_to_hit = true;
             }
+            // December Santa hat on the brand icon, mirrored (C# `_brandHat`, SettingsWindow.cs).
+            let brand_hat = scene.add_node(
+                notch_icon,
+                Style {
+                    position: Position::Absolute,
+                    inset: taffy::Rect {
+                        left: length(-8.0),
+                        top: length(-15.0),
+                        right: auto(),
+                        bottom: auto(),
+                    },
+                    size: Size {
+                        width: length(38.0),
+                        height: length(25.0),
+                    },
+                    ..Default::default()
+                },
+                NodeKind::Custom(Box::new(SantaHat)),
+            );
+            scene.set_transform(
+                brand_hat,
+                NodeTransform {
+                    scale: [-1.0, 1.0],
+                    ..NodeTransform::default()
+                },
+            );
+            if let Some(n) = scene.nodes.get_mut(brand_hat) {
+                n.handlers.transparent_to_hit = true;
+            }
+            scene.set_visible(brand_hat, false);
             let brand_txt = scene.add_node(
                 brand,
                 Style {
@@ -604,7 +729,7 @@ impl SettingsWindow {
                 .profile_name
                 .as_deref()
                 .filter(|s| !s.trim().is_empty())
-                .unwrap_or("You");
+                .unwrap_or(&me_account_name);
             let me_status = settings
                 .profile_status
                 .as_deref()
@@ -614,8 +739,15 @@ impl SettingsWindow {
                 .profile_color
                 .as_deref()
                 .and_then(Designs::try_color)
-                .unwrap_or(0xFF0A_84FF);
+                .unwrap_or_else(|| social_shell::avatar_color(me_name));
+            let me_rank = holm_core::sharing::DevRanks::of(sharing.my_public_key().as_deref());
 
+            // Tooltips take the design's raised surface, so light designs stay readable.
+            scene.tooltip_look = holm_ui::TooltipLook {
+                fill: theme.raised,
+                ink: Look::ink_on_color(theme.raised),
+                edge: theme.line,
+            };
             let me_card = scene.add_node(
                 sidebar,
                 Style {
@@ -642,6 +774,7 @@ impl SettingsWindow {
                     shadow: None,
                 },
             );
+            scene.set_tooltip(me_card, Some("Edit your profile"));
             let ev_me = Arc::clone(&events);
             if let Some(n) = scene.nodes.get_mut(me_card) {
                 n.cursor = CursorKind::Pointer;
@@ -667,11 +800,34 @@ impl SettingsWindow {
                 },
                 NodeKind::Container {
                     bg: Some(Brush::Solid(Color32(me_color))),
-                    border: None,
+                    // Developers and admins wear their rank's ring (C# `HubTheme.Ringed`).
+                    border: crate::social::chat_ui::rank_border_style(&theme, me_rank, 36.0),
                     radii: [18.0; 4],
                     shadow: None,
                 },
             );
+            let me_face_img = scene.add_node(
+                me_face,
+                Style {
+                    position: Position::Absolute,
+                    inset: taffy::Rect {
+                        left: length(0.0),
+                        top: length(0.0),
+                        right: length(0.0),
+                        bottom: length(0.0),
+                    },
+                    ..Default::default()
+                },
+                NodeKind::Image(holm_ui::ImageNodeData {
+                    texture: holm_ui::TextureId(0),
+                    intrinsic_size: [36.0, 36.0],
+                    uv: holm_ui::display_list::Rect::new(0.0, 0.0, 1.0, 1.0),
+                    tint: Color32::WHITE,
+                    filter: holm_ui::TextureFilter::Linear,
+                    radii: [18.0; 4],
+                }),
+            );
+            scene.set_visible(me_face_img, false);
             let me_face_t = scene.add_node(
                 me_face,
                 Style::default(),
@@ -711,9 +867,35 @@ impl SettingsWindow {
                     shadow: None,
                 },
             );
-            let me_name_node = scene.add_node(
+            // The name, then the rank's badge right after it (C# `HubTheme.WithRank`).
+            let me_name_row = scene.add_node(
                 me_words,
-                Style::default(),
+                Style {
+                    flex_direction: FlexDirection::Row,
+                    align_items: AlignItems::CENTER,
+                    min_size: Size {
+                        width: length(0.0),
+                        height: auto(),
+                    },
+                    ..Default::default()
+                },
+                NodeKind::Container {
+                    bg: None,
+                    border: None,
+                    radii: [0.0; 4],
+                    shadow: None,
+                },
+            );
+            let me_name_node = scene.add_node(
+                me_name_row,
+                Style {
+                    flex_shrink: 1.0,
+                    min_size: Size {
+                        width: length(0.0),
+                        height: auto(),
+                    },
+                    ..Default::default()
+                },
                 NodeKind::Text(Box::new(TextNodeData::new(
                     me_name,
                     TextStyle {
@@ -740,7 +922,12 @@ impl SettingsWindow {
                     },
                 ))),
             );
-            for nid in [me_face, me_face_t, me_words, me_name_node, me_status_node] {
+            let me_badge =
+                crate::social::chat_ui::add_rank_badge(scene, me_name_row, &theme, me_rank);
+            for nid in [me_face, me_face_t, me_face_img, me_words, me_name_row, me_name_node, me_status_node]
+                .into_iter()
+                .chain(me_badge)
+            {
                 if let Some(n) = scene.nodes.get_mut(nid) {
                     n.handlers.transparent_to_hit = true;
                 }
@@ -751,10 +938,16 @@ impl SettingsWindow {
                 sidebar,
                 Style {
                     flex_direction: FlexDirection::Column,
+                    // Takes the height left under the header; 100 % would run past the window.
                     flex_grow: 1.0,
+                    flex_basis: length(0.0),
                     size: Size {
                         width: percent(1.0),
-                        height: percent(1.0),
+                        height: auto(),
+                    },
+                    min_size: Size {
+                        width: length(0.0),
+                        height: length(0.0),
                     },
                     ..Default::default()
                 },
@@ -922,7 +1115,7 @@ impl SettingsWindow {
                 "activity",
                 '\u{E716}',
                 "Active now",
-                "What your friends are up to",
+                "",
                 false,
             );
             add_nav(
@@ -940,7 +1133,7 @@ impl SettingsWindow {
                 "achievements",
                 '\u{E734}',
                 "Achievements",
-                "What you've done with Holm",
+                "",
                 false,
             );
             add_nav(
@@ -1052,7 +1245,7 @@ impl SettingsWindow {
                 "start",
                 '\u{E8A9}',
                 "Start page",
-                "What the open notch shows, and where",
+                "Arrange sections and tools.",
                 false,
             );
             add_nav(
@@ -1061,7 +1254,7 @@ impl SettingsWindow {
                 "design",
                 '\u{E790}',
                 "Design",
-                "How Holm looks: the design, its accent colour, your own designs",
+                "Theme and accent colour.",
                 false,
             );
             add_nav(
@@ -1079,7 +1272,7 @@ impl SettingsWindow {
                 "updates",
                 '\u{E896}',
                 "Updates",
-                "New versions of Holm",
+                "",
                 false,
             );
 
@@ -1189,6 +1382,7 @@ impl SettingsWindow {
                     shadow: None,
                 },
             );
+            scene.set_tooltip(back_btn, Some("Back (Esc)"));
             let back_ic = scene.add_node(
                 back_btn,
                 Style::default(),
@@ -1314,6 +1508,7 @@ impl SettingsWindow {
                     shadow: None,
                 },
             );
+            scene.set_tooltip(maximize_btn, Some("Maximize / Restore"));
             let max_ic = scene.add_node(
                 maximize_btn,
                 Style::default(),
@@ -1360,6 +1555,7 @@ impl SettingsWindow {
                     shadow: None,
                 },
             );
+            scene.set_tooltip(close_btn, Some("Close (Esc)"));
             let close_ic = scene.add_node(
                 close_btn,
                 Style::default(),
@@ -1392,10 +1588,16 @@ impl SettingsWindow {
                 content,
                 Style {
                     flex_direction: FlexDirection::Column,
+                    // Takes the height left under the header; 100 % would run past the window.
                     flex_grow: 1.0,
+                    flex_basis: length(0.0),
                     size: Size {
                         width: percent(1.0),
-                        height: percent(1.0),
+                        height: auto(),
+                    },
+                    min_size: Size {
+                        width: length(0.0),
+                        height: length(0.0),
                     },
                     ..Default::default()
                 },
@@ -1459,6 +1661,26 @@ impl SettingsWindow {
                         .push(HubInternalEvent::ApplyClick);
                 }),
             );
+
+            // Window-wide winter snow, trim and lights (C# `_winterEffects`), off until December.
+            let winter_fx_node = scene.add_node(
+                surface_node,
+                Style {
+                    position: Position::Absolute,
+                    inset: taffy::Rect {
+                        left: length(0.0),
+                        top: length(0.0),
+                        right: length(0.0),
+                        bottom: length(0.0),
+                    },
+                    ..Default::default()
+                },
+                NodeKind::Custom(Box::new(winter_fx.clone())),
+            );
+            if let Some(n) = scene.nodes.get_mut(winter_fx_node) {
+                n.handlers.transparent_to_hit = true;
+            }
+            scene.set_visible(winter_fx_node, false);
 
             // Modal dialog scrim + card
             let dialog_scrim = scene.add_node(
@@ -1569,6 +1791,7 @@ impl SettingsWindow {
                         shadow: None,
                     },
                 );
+                scene.set_tooltip(lock_close_btn, Some("Close (Esc)"));
                 let lc_ic = scene.add_node(
                     lock_close_btn,
                     Style::default(),
@@ -1858,8 +2081,11 @@ impl SettingsWindow {
                 lock_error_node,
                 me_face,
                 me_face_t,
+                me_face_img,
                 me_name_node,
                 me_status_node,
+                brand_hat,
+                winter_fx_node,
             )
         };
 
@@ -1872,6 +2098,7 @@ impl SettingsWindow {
             design_page: None,
             updates_page: None,
             profile_page: None,
+            profile_draft: None,
             network_page: None,
             language_page: None,
             totp_page: None,
@@ -1908,18 +2135,25 @@ impl SettingsWindow {
             lock_overlay,
             lock_pw_input,
             lock_error_node,
+            unlock_check: None,
             surface_corners: geom.corners,
             surface_margin: geom.outer_margin,
             me_face_node,
             me_face_text_node,
+            me_face_image_node,
             me_name_node,
             me_status_node,
+            me_account_name,
+            me_picture: None,
             client_size: (geom.width, geom.height),
             last_header_click_s: -10.0,
             last_totp_unix_s: 0,
             totp_store,
             events,
             pending_actions: Vec::new(),
+            brand_hat,
+            winter_fx,
+            winter_fx_node,
         };
 
         if win.theme.look.prism {
@@ -2056,7 +2290,12 @@ impl SettingsWindow {
         self.start_page = None;
         self.design_page = None;
         self.updates_page = None;
-        self.profile_page = None;
+        if let Some(mut p) = self.profile_page.take() {
+            p.release_texture(&mut engine.textures);
+            if let Some(d) = p.take_draft() {
+                self.profile_draft = Some(d);
+            }
+        }
         self.network_page = None;
         self.language_page = None;
         self.totp_page = None;
@@ -2074,8 +2313,23 @@ impl SettingsWindow {
 
         self.current_page = target.clone();
 
+        // The back button names the page it goes back to (C# `SettingsWindow` back tooltip).
+        let back_tip = self
+            .history
+            .last()
+            .and_then(|k| self.nav_items.iter().find(|n| &n.key == k))
+            .map_or_else(
+                || "Back (Esc)".to_string(),
+                |n| {
+                    crate::l10n::L10n::format_str(
+                        "Back to {0} (Alt+Left)",
+                        &[&crate::l10n::L10n::t(&n.title)],
+                    )
+                },
+            );
         if let Some(scene) = engine.scene_mut(SurfaceRole::HubWindow) {
             scene.set_scroll_offset(self.page_host, 0.0, 0.0);
+            scene.set_tooltip(self.back_btn, Some(&back_tip));
 
             // Detach dynamic children (keep switch group pages in place, hide them)
             let group_roots: Vec<NodeId> = self.group_pages.values().copied().collect();
@@ -2104,6 +2358,10 @@ impl SettingsWindow {
                             settings,
                             account,
                         );
+                        let mut p = p;
+                        if let Some(d) = self.profile_draft.take() {
+                            p.restore_draft(scene, &self.theme, d);
+                        }
                         self.profile_page = Some(p);
                     }
                     "start" => {
@@ -2281,6 +2539,7 @@ impl SettingsWindow {
                 .profile_page
                 .as_ref()
                 .is_some_and(ProfilePageController::has_changes)
+            || self.profile_draft.is_some()
     }
 
     pub fn refresh_apply_state(
@@ -2507,13 +2766,23 @@ impl SettingsWindow {
         );
     }
 
+    /// The window's own pictures (the sidebar face, the profile page's) go with it.
+    pub fn release_textures(&mut self, textures: &mut holm_ui::TextureStore) {
+        if let Some((id, _)) = self.me_picture.take() {
+            textures.remove(id);
+        }
+        if let Some(ref mut p) = self.profile_page {
+            p.release_texture(textures);
+        }
+    }
+
     pub fn show_which_friend_code_dialog(&mut self, engine: &mut UiEngine) {
         self.show_dialog(
             engine,
             HubDialogSpec {
                 kind: DialogKind::WhichFriendCode,
                 title: "Which friend code?".to_string(),
-                message: "This computer has friends under its own friend code, and your account has another one. With the account's, friends reach you the same way on every computer; friends who only know this computer's code get your account's and can add it back. Keeping this computer's makes it the account's code on every computer instead.".to_string(),
+                message: "Choose one code for all devices. If you use your account code, friends who only have the local code can add you again.".to_string(),
                 buttons: vec![
                     ("Keep this computer's".to_string(), 0),
                     ("Use the account's".to_string(), 1),
@@ -2535,6 +2804,9 @@ impl SettingsWindow {
         {
             prof.apply_to(settings);
         }
+        if let Some(d) = self.profile_draft.take() {
+            d.apply_to(settings);
+        }
         settings.save();
         self.refresh_me_card(engine, settings);
         self.refresh_from_settings(engine, settings, platform, now_s);
@@ -2547,12 +2819,12 @@ impl SettingsWindow {
         self.pending_actions.push(HubAction::SettingsApplied);
     }
 
-    pub fn refresh_me_card(&self, engine: &mut UiEngine, settings: &AppSettings) {
+    pub fn refresh_me_card(&mut self, engine: &mut UiEngine, settings: &AppSettings) {
         let name = settings
             .profile_name
             .as_deref()
             .filter(|s| !s.trim().is_empty())
-            .unwrap_or("You")
+            .unwrap_or(&self.me_account_name)
             .to_string();
         let status = settings
             .profile_status
@@ -2564,8 +2836,31 @@ impl SettingsWindow {
             .profile_color
             .as_deref()
             .and_then(Designs::try_color)
-            .unwrap_or(0xFF0A_84FF);
-        let initials = initials_of(&name);
+            .unwrap_or_else(|| social_shell::avatar_color(&name));
+        // The picture covers the initials (C# `ProfileEditor.PictureBrush`).
+        let picture = settings
+            .profile_picture
+            .as_deref()
+            .filter(|b| !b.is_empty())
+            .and_then(|b64| {
+                if self.me_picture.as_ref().is_some_and(|(_, shown)| shown == b64) {
+                    return self.me_picture.as_ref().map(|(id, _)| *id);
+                }
+                let (w, h, rgba) = social_shell::decode_profile_picture_rgba(b64)?;
+                let id = self
+                    .me_picture
+                    .as_ref()
+                    .map_or_else(social_shell::alloc_profile_texture_id, |(id, _)| *id);
+                engine.textures.insert_rgba_straight(id, w, h, &rgba);
+                self.me_picture = Some((id, b64.to_string()));
+                Some(id)
+            });
+        if picture.is_none()
+            && let Some((id, _)) = self.me_picture.take()
+        {
+            engine.textures.remove(id);
+        }
+        let initials = if picture.is_some() { String::new() } else { initials_of(&name) };
         let initials_ink = Look::ink_on_color(Color32(me_color));
         if let Some(scene) = engine.scene_mut(SurfaceRole::HubWindow) {
             if let Some(n) = scene.nodes.get_mut(self.me_face_node)
@@ -2586,6 +2881,28 @@ impl SettingsWindow {
                     self.me_face_text_node,
                     DirtyFlags::LAYOUT | DirtyFlags::PAINT,
                 );
+            }
+            if let Some(n) = scene.nodes.get_mut(self.me_face_image_node)
+                && let NodeKind::Image(ref mut img) = n.kind
+                && let Some(id) = picture
+            {
+                img.texture = id;
+                scene.mark_dirty(self.me_face_image_node, DirtyFlags::PAINT);
+            }
+            scene.set_visible(self.me_face_image_node, picture.is_some());
+            // The person's own name and status show as typed; the fallbacks are translated.
+            for (node, verbatim) in [
+                (self.me_name_node, true),
+                (self.me_status_node, settings.profile_status.as_deref().is_some_and(|s| !s.trim().is_empty())),
+            ] {
+                if let Some(n) = scene.nodes.get_mut(node)
+                    && let NodeKind::Text(ref mut td) = n.kind
+                    && td.verbatim != verbatim
+                {
+                    td.verbatim = verbatim;
+                    td.cached_layout = None;
+                    scene.mark_dirty(node, DirtyFlags::LAYOUT | DirtyFlags::PAINT);
+                }
             }
             scene.set_text(self.me_name_node, name);
             scene.set_text(self.me_status_node, status);
@@ -2614,34 +2931,15 @@ impl SettingsWindow {
         self.refresh_apply_state(engine, settings, platform);
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub fn refresh_social_page_if_open(
-        &mut self,
-        engine: &mut UiEngine,
-        settings: &AppSettings,
-        platform: &PlatformServices,
-        sharing: &mut dyn SharingHooks,
-        account: &mut dyn AccountHooks,
-        available_update: Option<UpdateRelease>,
-        now_s: f64,
-    ) {
-        let should_rebuild = match self.current_page.as_str() {
-            "activity" | "achievements" | "add" => true,
-            "profile" => !self.has_unsaved_changes(settings, platform) && self.dialog_open.is_none(),
-            _ => false,
-        };
-        if should_rebuild {
-            let page = self.current_page.clone();
-            self.navigate(
-                engine,
-                &page,
-                settings,
-                platform,
-                sharing,
-                account,
-                available_update,
-                now_s,
-            );
+    /// Friends pages re-render their lists in place, as C# does: a rebuild would wipe typed
+    /// text, scroll position, pending results and restart loads (offline Add page looped).
+    /// The profile editor itself was already re-synced by `refresh_from_settings`.
+    pub fn refresh_social_page_if_open(&mut self, sharing: &mut dyn SharingHooks) {
+        if matches!(
+            self.current_page.as_str(),
+            "activity" | "achievements" | "add" | "profile"
+        ) {
+            sharing.refresh_hub_social_page();
         }
     }
 
@@ -2711,7 +3009,79 @@ impl SettingsWindow {
         if !self.locked {
             return true;
         }
-        if SettingsLock::verify(settings.settings_lock_hash.as_deref(), Some(password)) {
+        if self.show_unlock_wait(engine) {
+            return false;
+        }
+        let ok = SettingsLock::verify(settings.settings_lock_hash.as_deref(), Some(password));
+        let lockout = count_unlock_try(ok);
+        self.finish_unlock(
+            engine,
+            settings,
+            platform,
+            sharing,
+            account,
+            available_update,
+            ok,
+            lockout,
+            now_s,
+        )
+    }
+
+    /// Shows how long to wait after too many wrong passwords; false when a try is allowed now.
+    fn show_unlock_wait(&mut self, engine: &mut UiEngine) -> bool {
+        let waiting = UNLOCK_THROTTLE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .wait_seconds(Instant::now());
+        let Some(wait_seconds) = waiting else {
+            return false;
+        };
+        if let Some(scene) = engine.scene_mut(SurfaceRole::HubWindow)
+            && let Some(err_id) = self.lock_error_node
+        {
+            scene.set_text(err_id, too_many_attempts(wait_seconds));
+            scene.set_visible(err_id, true);
+        }
+        true
+    }
+
+    /// Checks the password on a worker thread, as C# 2.9.2's Task.Run: PBKDF2 with 600,000 rounds
+    /// would stall the window. `step` picks the answer up.
+    pub fn begin_unlock(
+        &mut self,
+        engine: &mut UiEngine,
+        settings: &AppSettings,
+        dispatcher: Arc<dyn UiDispatcher>,
+        password: String,
+    ) {
+        if !self.locked || self.unlock_check.is_some() || self.show_unlock_wait(engine) {
+            return;
+        }
+        let hash = settings.settings_lock_hash.clone();
+        let (answer, check) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let ok = SettingsLock::verify(hash.as_deref(), Some(&password));
+            let _ = answer.send((ok, count_unlock_try(ok)));
+            // Nothing to run: this only wakes the UI thread so that `step` reads the answer.
+            dispatcher.post(Box::new(|| {}));
+        });
+        self.unlock_check = Some(check);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finish_unlock(
+        &mut self,
+        engine: &mut UiEngine,
+        settings: &AppSettings,
+        platform: &PlatformServices,
+        sharing: &mut dyn SharingHooks,
+        account: &mut dyn AccountHooks,
+        available_update: Option<UpdateRelease>,
+        ok: bool,
+        lockout: Option<u64>,
+        now_s: f64,
+    ) -> bool {
+        if ok {
             self.locked = false;
             if let Some(scene) = engine.scene_mut(SurfaceRole::HubWindow) {
                 if let Some(overlay) = self.lock_overlay.take() {
@@ -2734,12 +3104,23 @@ impl SettingsWindow {
                     false,
                 );
             }
+            // Focus came while locked and `on_focus_changed` skipped this: the open chat now
+            // counts as read and GIFs play again (C# `Reading` checks `IsLocked`).
+            if self.active {
+                sharing.set_hub_active(true, (now_s.max(0.0) * 1000.0).round() as u64);
+                if self.current_page == "chat" {
+                    sharing.on_hub_page_shown("chat");
+                }
+            }
             self.refresh_badges(engine, sharing);
             true
         } else {
             if let Some(scene) = engine.scene_mut(SurfaceRole::HubWindow) {
                 if let Some(err_id) = self.lock_error_node {
-                    scene.set_text(err_id, tr("Incorrect password."));
+                    match lockout {
+                        Some(seconds) => scene.set_text(err_id, too_many_attempts(seconds)),
+                        None => scene.set_text(err_id, tr("Incorrect password.")),
+                    }
                     scene.set_visible(err_id, true);
                 }
                 if let Some(pw_id) = self.lock_pw_input {
@@ -2769,12 +3150,15 @@ impl SettingsWindow {
             {
                 if let Some(n) = scene.nodes.get_mut(nid) {
                     let mut st = n.style.clone();
-                    st.inset = taffy::Rect {
-                        left: length(margin),
-                        top: length(margin),
-                        right: length(margin),
-                        bottom: length(margin),
-                    };
+                    // The surface is in the flow: its margin places it, an inset would shift it again.
+                    if nid != self.surface_node {
+                        st.inset = taffy::Rect {
+                            left: length(margin),
+                            top: length(margin),
+                            right: length(margin),
+                            bottom: length(margin),
+                        };
+                    }
                     if nid == self.surface_node {
                         st.margin = taffy::Rect {
                             left: length(margin),
@@ -3070,9 +3454,11 @@ impl SettingsWindow {
                 .get(&SurfaceRole::HubWindow)
                 .map(|s| s.scale)
                 .unwrap_or(1.0);
+            // A maximized window fills the work area: square corners, as `set_maximized`.
+            let corners = if self.maximized { 0.0 } else { f64::from(geom.corners) };
             engine.set_rounded_window_region(
                 SurfaceRole::HubWindow,
-                (f64::from(geom.corners) * scale).round() as i32,
+                (corners * scale).round() as i32,
             );
         }
     }
@@ -3107,6 +3493,36 @@ impl SettingsWindow {
         let _ = dp.import_design_from_path(scene, &self.theme, settings, path, None);
     }
 
+    /// The December hat and the window-wide snow scene (C# `SetWinterAppearance`); called every step.
+    pub fn set_winter_appearance(
+        &mut self,
+        engine: &mut UiEngine,
+        winter: WinterScene,
+        show_hat: bool,
+        now_s: f64,
+    ) {
+        let Some(scene) = engine.scene_mut(SurfaceRole::HubWindow) else {
+            return;
+        };
+        let winter = if self.visible { winter } else { WinterScene::default() };
+        if scene.nodes.get(self.brand_hat).is_some_and(|n| n.visible != show_hat) {
+            scene.set_visible(self.brand_hat, show_hat);
+        }
+        if self.winter_fx.scene() != winter {
+            self.winter_fx.set_scene(winter);
+            scene.set_visible(self.winter_fx_node, winter.is_visible());
+            scene.mark_dirty(self.winter_fx_node, DirtyFlags::PAINT);
+        }
+        let h = scene
+            .nodes
+            .get(self.winter_fx_node)
+            .map(|n| n.window_rect.height)
+            .unwrap_or(0.0);
+        if self.winter_fx.step(now_s, h) {
+            scene.mark_dirty(self.winter_fx_node, DirtyFlags::PAINT);
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn step(
         &mut self,
@@ -3123,6 +3539,26 @@ impl SettingsWindow {
         task_visible: bool,
         now_s: f64,
     ) -> Vec<HubAction> {
+        if let Some(check) = self.unlock_check.as_ref() {
+            match check.try_recv() {
+                Ok((ok, lockout)) => {
+                    self.unlock_check = None;
+                    self.finish_unlock(
+                        engine,
+                        settings,
+                        platform,
+                        sharing,
+                        account,
+                        available_update.clone(),
+                        ok,
+                        lockout,
+                        now_s,
+                    );
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => self.unlock_check = None,
+            }
+        }
         let switch_events = self.switches.drain_events();
         for ev in switch_events {
             match ev {
@@ -3198,6 +3634,10 @@ impl SettingsWindow {
                         self.pending_actions.push(HubAction::ToggleMaximize);
                     } else {
                         self.last_header_click_s = now_s;
+                        // Dragging a maximized hub restores it first, as Windows does.
+                        if self.maximized {
+                            self.pending_actions.push(HubAction::ToggleMaximize);
+                        }
                         self.pending_actions.push(HubAction::BeginMoveDrag);
                     }
                 }
@@ -3217,16 +3657,7 @@ impl SettingsWindow {
                             _ => None,
                         })
                         .unwrap_or_default();
-                    self.unlock_with_password(
-                        engine,
-                        settings,
-                        platform,
-                        sharing,
-                        account,
-                        available_update.clone(),
-                        &entered,
-                        now_s,
-                    );
+                    self.begin_unlock(engine, settings, Arc::clone(&dispatcher), entered);
                 }
                 HubInternalEvent::DialogChoice(kind, choice) => {
                     self.hide_dialog(engine);
@@ -3316,7 +3747,7 @@ impl SettingsWindow {
         if let Some(ref mut up) = self.updates_page
             && let Some(scene) = engine.scene_mut(SurfaceRole::HubWindow)
         {
-            let (auto_changed, avail_changed) = up.drain_and_step(
+            let (auto_changed, avail_changed, installed) = up.drain_and_step(
                 scene,
                 &self.theme,
                 settings,
@@ -3335,6 +3766,9 @@ impl SettingsWindow {
             if let Some(rel) = avail_changed {
                 self.pending_actions
                     .push(HubAction::AvailableUpdateChanged(rel));
+            }
+            if installed {
+                self.pending_actions.push(HubAction::QuitForUpdate);
             }
         }
 
@@ -3916,5 +4350,35 @@ impl SettingsLockPageController {
             }
         }
         changed
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unlock_throttle_waits_after_five_wrong_passwords_and_resets_on_success() {
+        let start = Instant::now();
+        let mut throttle = UnlockThrottle::default();
+        for _ in 0..4 {
+            assert_eq!(throttle.failed(start), None);
+        }
+        assert_eq!(throttle.wait_seconds(start), None);
+
+        assert_eq!(throttle.failed(start), Some(5));
+        assert_eq!(throttle.wait_seconds(start), Some(5));
+        assert_eq!(throttle.wait_seconds(start + Duration::from_millis(4100)), Some(1));
+        assert_eq!(throttle.wait_seconds(start + Duration::from_secs(5)), None);
+        assert_eq!(throttle.failed(start + Duration::from_secs(5)), Some(10));
+        for _ in 0..10 {
+            throttle.failed(start);
+        }
+        assert_eq!(throttle.failed(start), Some(300), "the wait never grows past 5 minutes");
+
+        throttle.succeeded();
+        assert_eq!(throttle.wait_seconds(start), None);
+        assert_eq!(throttle.failed(start), None);
+        assert_eq!(too_many_attempts(5), "Too many attempts. Try again in 5s.");
     }
 }

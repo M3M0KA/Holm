@@ -7,8 +7,6 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use base64::Engine as _;
-use base64::engine::general_purpose::STANDARD;
 use holm_core::settings::{AppSettings, Friend};
 use holm_core::sharing::{
     CancelToken, ChatCrypto, ChatGroup, ChatMessageMeta, ChatReaction, ChatState, ChatStore,
@@ -30,6 +28,7 @@ use taffy::prelude::*;
 use url::Url;
 
 use crate::assets;
+use crate::image_security::ImageSecurity;
 use crate::social::SocialContext;
 use crate::state::SocialCommand;
 use crate::windows::notch::home::clear_children;
@@ -503,22 +502,6 @@ pub fn remember_gif_in_settings(settings: &mut AppSettings, clean_url: &str) -> 
     true
 }
 
-fn decode_avatar_rgba(b64: &str) -> Option<(String, u32, u32, Vec<u8>)> {
-    if b64.is_empty() || b64.len() > 24_000 {
-        return None;
-    }
-    let bytes = STANDARD.decode(b64).ok()?;
-    if bytes.is_empty() || bytes.len() > 16_384 {
-        return None;
-    }
-    let img = image::load_from_memory(&bytes).ok()?;
-    if img.width() == 0 || img.height() == 0 || img.width() > 512 || img.height() > 512 {
-        return None;
-    }
-    let rgba = img.to_rgba8();
-    let (w, h) = rgba.dimensions();
-    Some((b64.to_string(), w, h, rgba.into_raw()))
-}
 
 // ---------------------------------------------------------------------------
 // Internal Events & Overlays
@@ -579,6 +562,9 @@ enum ChatUiEvent {
     CopyText(String),
     OpenRemoveConfirm(String),
     ConfirmRemoveFriend(String),
+    OpenBlockConfirm(String),
+    ConfirmBlockFriend(String),
+    MarkSafetyVerified(String),
     RemoveFriendFinished {
         name: String,
         notified: bool,
@@ -644,6 +630,9 @@ enum ChatOverlay {
     RemoveConfirm {
         friend: Friend,
     },
+    BlockConfirm {
+        friend: Friend,
+    },
     LeaveGroupConfirm {
         group: ChatGroup,
     },
@@ -654,6 +643,8 @@ enum ChatOverlay {
         title: String,
         body: String,
         copy_text: Option<String>,
+        /// The friend whose safety number can still be marked as verified.
+        verify_key: Option<String>,
     },
     CreateGroup {
         name_draft: String,
@@ -709,7 +700,7 @@ struct PendingAvatarUpload {
     cache_key: String,
     width: u32,
     height: u32,
-    rgba_straight: Vec<u8>,
+    rgba_premul: Vec<u8>,
 }
 
 // ---------------------------------------------------------------------------
@@ -916,6 +907,11 @@ impl ChatUiState {
         }
     }
 
+    /// The GIF search waits for its typing pause.
+    pub fn needs_tick(&self) -> bool {
+        self.controller.as_ref().is_some_and(ChatPageController::needs_tick)
+    }
+
     pub fn on_hub_page_shown(&mut self, key: &str) {
         if key == "chat"
             && let Some(ref mut ctrl) = self.controller
@@ -1029,6 +1025,8 @@ pub struct ChatPageController {
     retired_players: Vec<GifPlayer>,
     needs_layout_nodes: Vec<NodeId>,
     avatar_textures: HashMap<String, TextureId>,
+    /// Pictures that failed the safe decode, so a list rebuild doesn't decode them again.
+    bad_avatars: HashSet<String>,
     pending_avatars: Vec<PendingAvatarUpload>,
     retired_textures: Vec<TextureId>,
 
@@ -1466,6 +1464,7 @@ impl ChatPageController {
                 }
             }),
         );
+        scene.set_tooltip(new_group_btn, Some("New group chat"));
 
         let add_friend_btn = make_round_icon_button(
             scene,
@@ -1493,6 +1492,7 @@ impl ChatPageController {
                 }
             }),
         );
+        scene.set_tooltip(add_friend_btn, Some("Add a friend"));
 
         let list_scroll = scene.add_node(
             left_pane,
@@ -1872,6 +1872,7 @@ impl ChatPageController {
                 }
             }),
         );
+        scene.set_tooltip(members_btn, Some("Group members"));
         scene.set_visible(members_btn, false);
 
         // Header bottom 1px line
@@ -2066,6 +2067,7 @@ impl ChatPageController {
                 }
             }),
         );
+        scene.set_tooltip(cancel_edit_btn, Some("Cancel edit (Esc)"));
 
         // Composer pill (`CornerRadius 21`, `MinHeight 42`, `CardStrong`, `InkA(0x1C)`)
         let composer_box = scene.add_node(
@@ -2126,6 +2128,7 @@ impl ChatPageController {
                 }
             }),
         );
+        scene.set_tooltip(attach_btn, Some("Send files"));
 
         let input_host = scene.add_node(
             composer_box,
@@ -2289,6 +2292,7 @@ impl ChatPageController {
                 }
             }),
         );
+        scene.set_tooltip(send_btn, Some("Send (Enter)"));
         scene.set_transform(
             send_btn,
             NodeTransform {
@@ -2430,6 +2434,7 @@ impl ChatPageController {
             retired_players: Vec::new(),
             needs_layout_nodes: Vec::new(),
             avatar_textures: HashMap::new(),
+            bad_avatars: HashSet::new(),
             pending_avatars: Vec::new(),
             retired_textures: Vec::new(),
             selected_friend: None,
@@ -2531,6 +2536,7 @@ impl ChatPageController {
             ChatOverlay::GroupMenu { .. } => "group_menu",
             ChatOverlay::BubbleMenu { .. } => "bubble_menu",
             ChatOverlay::RemoveConfirm { .. } => "remove_confirm",
+            ChatOverlay::BlockConfirm { .. } => "block_confirm",
             ChatOverlay::LeaveGroupConfirm { .. } => "leave_group_confirm",
             ChatOverlay::RemoveFailedInfo { .. } => "remove_failed_info",
             ChatOverlay::SafetyDialog { .. } => "safety_dialog",
@@ -2613,6 +2619,13 @@ impl ChatPageController {
             .unwrap_or_else(|e| e.into_inner())
             .push_back(ChatUiEvent::RefreshExternal);
         self.social.dispatcher.post(Box::new(|| {}));
+    }
+
+    pub fn needs_tick(&self) -> bool {
+        matches!(
+            self.overlay,
+            ChatOverlay::GifPicker { debounce_deadline_ms: Some(d), .. } if d != 0
+        )
     }
 
     pub fn on_tick(&mut self, now_ms: u64) {
@@ -2711,12 +2724,7 @@ impl ChatPageController {
                 existing
             } else {
                 let id = TextureId(NEXT_AVATAR_TEXTURE_ID.fetch_add(1, Ordering::Relaxed));
-                textures.insert_rgba_straight(
-                    id,
-                    pending.width,
-                    pending.height,
-                    &pending.rgba_straight,
-                );
+                textures.insert_rgba_premul(id, pending.width, pending.height, pending.rgba_premul);
                 self.avatar_textures.insert(pending.cache_key, id);
                 id
             };
@@ -3041,16 +3049,35 @@ impl ChatPageController {
                             title: "End-to-end encrypted group".to_string(),
                             body,
                             copy_text: Some(safety),
+                            verify_key: None,
                         };
                         self.render_overlay(scene);
-                    } else if let Some(ref friend) = self.selected_friend {
+                    } else if let Some(friend) = self
+                        .selected_friend
+                        .as_ref()
+                        .map(|f| self.effective_friends().find(&f.key).unwrap_or_else(|| f.clone()))
+                    {
                         let one_to_one = self
                             .social
                             .my_public_key()
                             .map(|my_k| ChatCrypto::safety_number(&my_k, &friend.key));
+                        let verified = self.effective_friends().is_safety_number_verified(&friend);
                         let body = if let Some(ref code) = one_to_one {
+                            let verify_note = match friend.key_pinned_at {
+                                _ if !verified => String::new(),
+                                Some(pinned) => {
+                                    let day = zoned_local(pinned, &TimeZone::system());
+                                    format!(
+                                        "\n\nVerified on {:04}-{:02}-{:02}.",
+                                        day.year(),
+                                        day.month(),
+                                        day.day()
+                                    )
+                                }
+                                None => "\n\nSafety number verified.".to_string(),
+                            };
                             format!(
-                                "Messages with {} are encrypted with ECDH P-256 + AES-256-GCM in transit and encrypted locally on disk.\n\nCompare this safety number with {} to verify your connection:\n\n{code}",
+                                "Messages with {} are encrypted with ECDH P-256 + AES-256-GCM in transit and encrypted locally on disk.\n\nCompare this safety number with {} to verify your connection:\n\n{code}{verify_note}",
                                 friend.name, friend.name
                             )
                         } else {
@@ -3062,6 +3089,7 @@ impl ChatPageController {
                         self.overlay = ChatOverlay::SafetyDialog {
                             title: "End-to-end encrypted chat".to_string(),
                             body,
+                            verify_key: (one_to_one.is_some() && !verified).then(|| friend.key.clone()),
                             copy_text: one_to_one,
                         };
                         self.render_overlay(scene);
@@ -3317,6 +3345,29 @@ impl ChatPageController {
                     if let Some(friend) = self.effective_friends().find(&key) {
                         self.dismiss_overlay(scene);
                         self.remove_friend(scene, &friend);
+                    }
+                }
+                ChatUiEvent::OpenBlockConfirm(key) => {
+                    if let Some(friend) = self.effective_friends().find(&key) {
+                        self.overlay = ChatOverlay::BlockConfirm { friend };
+                        self.render_overlay(scene);
+                    }
+                }
+                ChatUiEvent::ConfirmBlockFriend(key) => {
+                    if let Some(friend) = self.effective_friends().find(&key) {
+                        self.dismiss_overlay(scene);
+                        self.block_friend(scene, &friend);
+                    }
+                }
+                ChatUiEvent::MarkSafetyVerified(key) => {
+                    self.dismiss_overlay(scene);
+                    if let Some(friend) = self.effective_friends().find(&key)
+                        && self.effective_friends().verify_safety_number(&friend)
+                    {
+                        if self.selected_friend.as_ref().is_some_and(|f| f.key == key) {
+                            self.selected_friend = self.effective_friends().find(&key);
+                        }
+                        self.show_header(scene);
                     }
                 }
                 ChatUiEvent::RemoveFriendFinished { name, notified } => {
@@ -3831,6 +3882,38 @@ impl ChatPageController {
         if matches!(self.overlay, ChatOverlay::None) {
             scene.set_focus(Some(self.composer_input));
         }
+    }
+
+    /// Who reacted with what, one per line; ours says a click removes it (C# `Reactions`).
+    fn reaction_tooltip(
+        &self,
+        friend: Option<&Friend>,
+        group: Option<&ChatGroup>,
+        msg: &FriendMessage,
+        meta: Option<&ChatMessageMeta>,
+    ) -> String {
+        let mine = |e: &str| crate::l10n::L10n::format_str("You {0} · click to remove", &[e]);
+        let mut who = Vec::new();
+        if let (Some(grp), Some(gr)) = (group, meta.and_then(|m| m.group_reactions.as_ref()))
+            && !gr.is_empty()
+        {
+            let my_key = self.social.my_public_key();
+            for (k, e) in gr {
+                if my_key.as_deref() == Some(k.as_str()) {
+                    who.push(mine(e));
+                } else {
+                    who.push(format!("{} {e}", self.group_member_name(grp, Some(k), None)));
+                }
+            }
+        } else {
+            if let Some(e) = msg.my_reaction.as_deref() {
+                who.push(mine(e));
+            }
+            if let Some(e) = msg.their_reaction.as_deref() {
+                who.push(format!("{} {e}", friend.map_or("", |f| f.name.as_str())));
+            }
+        }
+        who.join("\n")
     }
 
     fn group_member_name(&self, group: &ChatGroup, key: Option<&str>, fallback: Option<&str>) -> String {
@@ -4959,6 +5042,8 @@ impl ChatPageController {
                 scene.mark_dirty(self.header_status, DirtyFlags::PAINT);
             }
             scene.set_visible(self.lock_btn, true);
+            self.set_lock_color(scene, self.theme.green);
+            scene.set_tooltip(self.lock_btn, Some("End-to-end encrypted · Click to verify"));
             scene.set_visible(self.wave_btn, false);
             scene.set_visible(self.call_btn, false);
             scene.set_visible(self.stream_btn, false);
@@ -5005,11 +5090,39 @@ impl ChatPageController {
         } else {
             "Offline · messages wait about 12 hours"
         };
-        let status_line = match friend.status.as_deref() {
+        let mut status_line = match friend.status.as_deref() {
             Some(st) if !st.trim().is_empty() => format!("{base_status} · {}", st.trim()),
             _ => base_status.to_string(),
         };
+        if self
+            .effective_friends()
+            .has_name_collision(Some(&friend.name), Some(&friend.key))
+        {
+            status_line.push_str(" · Duplicate name — check safety number");
+        }
         scene.set_text(self.header_status, status_line);
+        // The lock is green once the safety number was compared and marked as verified.
+        let verified = self
+            .effective_friends()
+            .find(&friend.key)
+            .is_some_and(|stored| self.effective_friends().is_safety_number_verified(&stored));
+        self.set_lock_color(scene, if verified { self.theme.green } else { self.theme.dim });
+        scene.set_tooltip(
+            self.lock_btn,
+            Some(if verified {
+                "End-to-end encrypted · Safety number verified"
+            } else {
+                "End-to-end encrypted · Click to verify safety number"
+            }),
+        );
+        for (button, template) in [
+            (self.wave_btn, "Wave at {0}"),
+            (self.call_btn, "Video call with {0}"),
+            (self.stream_btn, "Share your screen with {0}"),
+        ] {
+            let tip = crate::l10n::L10n::format_str(template, &[&friend.name]);
+            scene.set_tooltip(button, Some(&tip));
+        }
         if let Some(n) = scene.nodes.get_mut(self.header_status)
             && let NodeKind::Text(ref mut td) = n.kind
         {
@@ -5038,6 +5151,22 @@ impl ChatPageController {
                         });
                 }
             }));
+        }
+    }
+
+    fn set_lock_color(&self, scene: &mut Scene, color: Color32) {
+        let Some(icon) = scene
+            .nodes
+            .get(self.lock_btn)
+            .and_then(|n| n.children.first().copied())
+        else {
+            return;
+        };
+        if let Some(n) = scene.nodes.get_mut(icon)
+            && let NodeKind::Icon { color: ref mut current, .. } = n.kind
+        {
+            *current = color;
+            scene.mark_dirty(icon, DirtyFlags::PAINT);
         }
     }
 
@@ -5105,10 +5234,19 @@ impl ChatPageController {
     fn build_face(&mut self, scene: &mut Scene, parent: NodeId, friend: &Friend, size: f32) {
         let fill = avatar_color(&friend.name, friend.color.as_deref());
         let rank_border = rank_border_style(&self.theme, DevRanks::of(Some(&friend.key)), size);
-        let decoded = friend.picture.as_deref().and_then(decode_avatar_rgba);
-        let cached_tex = decoded
-            .as_ref()
-            .and_then(|(b64, ..)| self.avatar_textures.get(b64).copied());
+        let picture = friend.picture.as_deref().filter(|p| !p.is_empty());
+        let cached_tex = picture.and_then(|b64| self.avatar_textures.get(b64).copied());
+        // Decoded only once per picture, through the bounded header-first path.
+        let decoded = match picture {
+            Some(b64) if cached_tex.is_none() && !self.bad_avatars.contains(b64) => {
+                let img = ImageSecurity::avatar(Some(b64));
+                if img.is_none() {
+                    self.bad_avatars.insert(b64.to_string());
+                }
+                img.map(|img| (b64.to_string(), img))
+            }
+            _ => None,
+        };
 
         let face = scene.add_node(
             parent,
@@ -5198,17 +5336,15 @@ impl ChatPageController {
             n.handlers.transparent_to_hit = true;
         }
 
-        if cached_tex.is_none()
-            && let Some((cache_key, width, height, rgba_straight)) = decoded
-        {
+        if let Some((cache_key, img)) = decoded {
             self.pending_avatars.push(PendingAvatarUpload {
                 face_node: face,
                 initials_node,
                 image_node,
                 cache_key,
-                width,
-                height,
-                rgba_straight,
+                width: img.width,
+                height: img.height,
+                rgba_premul: img.rgba_premul,
             });
         }
     }
@@ -5775,12 +5911,17 @@ impl ChatPageController {
                         meta.and_then(|m| m.sender_key.as_deref()),
                         meta.and_then(|m| m.sender_name.as_deref()),
                     );
-                    let fake = Friend {
+                    // A member who is a friend shows the face we know them by.
+                    let known = meta
+                        .and_then(|m| m.sender_key.as_deref())
+                        .and_then(|k| self.effective_friends().find(k));
+                    let face = known.unwrap_or_else(|| Friend {
                         key: meta.and_then(|m| m.sender_key.clone()).unwrap_or_default(),
                         name: sname,
+                        color: Some(format!("#{:06X}", self.theme.accent.0 & 0x00FF_FFFF)),
                         ..Default::default()
-                    };
-                    self.build_face(scene, avatar_slot, &fake, 28.0);
+                    });
+                    self.build_face(scene, avatar_slot, &face, 28.0);
                 } else if let Some(fr) = friend {
                     self.build_face(scene, avatar_slot, fr, 28.0);
                 }
@@ -6171,6 +6312,8 @@ impl ChatPageController {
                     n.handlers.transparent_to_hit = true;
                 }
             }
+            let tip = self.reaction_tooltip(friend, group, msg, meta);
+            scene.set_tooltip(pill, Some(&tip));
             if msg.my_reaction.is_some()
                 && let Some(n) = scene.nodes.get_mut(pill)
             {
@@ -6660,14 +6803,22 @@ impl ChatPageController {
         if paths.is_empty() {
             return;
         }
+        // The Beam task card says what happens next (C# SendChatFiles shows no peek).
         self.sent_files_log
             .push((friend.key.clone(), paths.to_vec()));
-        self.social.push_command(SocialCommand::ShowPeek {
-            glyph: Some("\u{E8B7}".to_string()),
-            title: format!("Beaming to {}", friend.name),
-            subtitle: format!("{} file(s) queued", paths.len()),
-            duration_s: 3.0,
-        });
+    }
+
+    /// Removes the friend, forgets the conversation and drops everything their key sends from now on
+    /// (`NotchWindow.Hub.BlockFriendFromChat`).
+    pub fn block_friend(&mut self, scene: &mut Scene, friend: &Friend) {
+        self.effective_friends().block_friend(friend);
+        {
+            let mut chats = self.social.chats.lock().unwrap_or_else(|e| e.into_inner());
+            chats.forget(&friend.key);
+        }
+        // UI settings take the new block list before their next save, or it would be lost.
+        self.social.push_command(SocialCommand::SettingsMutated);
+        self.refresh_friends(scene, None);
     }
 
     pub fn remove_friend(&mut self, scene: &mut Scene, friend: &Friend) {
@@ -6951,11 +7102,18 @@ impl ChatPageController {
                     scene,
                     x,
                     y,
-                    vec![(
-                        "Remove friend…".to_string(),
-                        true,
-                        ChatUiEvent::OpenRemoveConfirm(friend.key),
-                    )],
+                    vec![
+                        (
+                            "Remove friend…".to_string(),
+                            true,
+                            ChatUiEvent::OpenRemoveConfirm(friend.key.clone()),
+                        ),
+                        (
+                            "Block friend…".to_string(),
+                            true,
+                            ChatUiEvent::OpenBlockConfirm(friend.key),
+                        ),
+                    ],
                 );
                 scene.set_focus(Some(self.overlay_layer));
             }
@@ -7011,6 +7169,22 @@ impl ChatPageController {
                 );
                 scene.set_focus(Some(self.overlay_layer));
             }
+            ChatOverlay::BlockConfirm { friend } => {
+                self.render_modal_dialog(
+                    scene,
+                    &format!("Block {}?", friend.name),
+                    "This removes the friend, deletes your local conversation history, and blocks all future messages, requests, and offers from their key.",
+                    vec![
+                        ("Cancel".to_string(), false, ChatUiEvent::DismissOverlay),
+                        (
+                            "Block".to_string(),
+                            true,
+                            ChatUiEvent::ConfirmBlockFriend(friend.key),
+                        ),
+                    ],
+                );
+                scene.set_focus(Some(self.overlay_layer));
+            }
             ChatOverlay::LeaveGroupConfirm { group } => {
                 self.render_modal_dialog(
                     scene,
@@ -7040,10 +7214,18 @@ impl ChatPageController {
                 title,
                 body,
                 copy_text,
+                verify_key,
             } => {
                 let mut buttons = Vec::new();
                 if let Some(txt) = copy_text {
                     buttons.push(("Copy".to_string(), false, ChatUiEvent::CopyText(txt)));
+                }
+                if let Some(key) = verify_key {
+                    buttons.push((
+                        "Mark verified".to_string(),
+                        false,
+                        ChatUiEvent::MarkSafetyVerified(key),
+                    ));
                 }
                 buttons.push(("OK".to_string(), true, ChatUiEvent::DismissOverlay));
                 self.render_modal_dialog(scene, &title, &body, buttons);
@@ -7734,10 +7916,15 @@ impl ChatPageController {
         );
         let my_key = self.social.my_public_key();
         for m in &current.members {
-            let label = if my_key.as_deref() == Some(m.key.as_str()) {
+            let is_me = my_key.as_deref() == Some(m.key.as_str());
+            let is_friend = !is_me && self.effective_friends().find(&m.key).is_some();
+            let base_name = self.group_member_name(&current, Some(&m.key), Some(&m.name));
+            let label = if is_me {
                 format!("{} (You)", m.name)
+            } else if is_friend {
+                base_name
             } else {
-                self.group_member_name(&current, Some(&m.key), Some(&m.name))
+                format!("{base_name} (not a friend)")
             };
             scene.add_node(
                 dialog,
@@ -7747,7 +7934,11 @@ impl ChatPageController {
                     TextStyle {
                         font_family: self.theme.look.font_key().to_string(),
                         font_size: 12.5,
-                        color: self.theme.look.ink,
+                        color: if is_me || is_friend {
+                            self.theme.look.ink
+                        } else {
+                            self.theme.dim
+                        },
                         max_lines: Some(1),
                         trimming: TextTrimming::CharacterEllipsis,
                         ..TextStyle::default()
@@ -9224,7 +9415,7 @@ async fn search_with_custom_base(
         .timeout(GifSearch::TIMEOUT)
         .user_agent("Holm-Chat/1")
         .build()
-        .map_err(|e| GifSearchError::Network(e.to_string()))?;
+        .map_err(|_| GifSearchError::Network)?;
 
     let q = words.unwrap_or("").trim();
     let base = base_url.trim_end_matches('/');
@@ -9233,7 +9424,7 @@ async fn search_with_custom_base(
     } else {
         Url::parse(&format!("{base}/v1/gifs/search"))
     }
-    .map_err(|e| GifSearchError::Network(e.to_string()))?;
+    .map_err(|_| GifSearchError::Network)?;
 
     {
         let mut pairs = endpoint.query_pairs_mut();
@@ -9249,7 +9440,7 @@ async fn search_with_custom_base(
         if err.is_timeout() {
             GifSearchError::Timeout
         } else {
-            GifSearchError::Network(err.to_string())
+            GifSearchError::Network
         }
     })?;
 
@@ -9264,7 +9455,7 @@ async fn search_with_custom_base(
     let body = resp
         .text()
         .await
-        .map_err(|e| GifSearchError::Network(e.to_string()))?;
+        .map_err(|_| GifSearchError::Network)?;
     Ok(GifSearch::parse(&body))
 }
 
@@ -9457,6 +9648,82 @@ mod tests {
             .push_back(ChatUiEvent::ConfirmLeaveGroup(gid));
         assert!(ctrl.sync_scene(&mut scene2, None, 400));
         assert!(social_sup.groups().is_empty());
+    }
+
+    /// 2.9.2 chat actions: mark a safety number as verified, then block the friend.
+    #[test]
+    fn chat_ui_verify_safety_number_then_block_friend() {
+        use holm_core::sharing::crypto::{
+            base64url_encode, export_p256_spki_der, generate_p256_keypair,
+        };
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let _guard = rt.enter();
+        let dir = TempDir::new().unwrap();
+        let key = base64url_encode(&export_p256_spki_der(&generate_p256_keypair().unwrap()).unwrap());
+        let bob = Friend {
+            key: key.clone(),
+            name: "Bob".to_string(),
+            topic: "t-bob".to_string(),
+            ..Default::default()
+        };
+        let mut platform = PlatformServices::none_in(dir.path());
+        platform.identity = Arc::new(UnixIdentityPlatform::new(dir.path()));
+        let mut app = AppContext::new(platform, Arc::new(QueueUiDispatcher::new()));
+        app.runtime_handle = Some(rt.handle().clone());
+        app.settings.friends = vec![bob.clone()];
+        let social = SocialContext::new_in_folder(&app, Some(dir.path().to_path_buf()));
+        let _ = social.friends.ensure_me().unwrap();
+        let stored_key = social.friends.friends()[0].key.clone();
+
+        let theme = HubTheme::from_settings(&AppSettings::default());
+        let mut scene = Scene::new();
+        let root = scene.root;
+        let mut ctrl =
+            ChatPageController::build(Arc::clone(&social), &mut scene, root, &theme, Some(bob), None);
+
+        // Verify: the friend keeps a pinned, verified safety number and the dialog says so.
+        ctrl.events
+            .lock()
+            .unwrap()
+            .push_back(ChatUiEvent::MarkSafetyVerified(stored_key.clone()));
+        ctrl.sync_scene(&mut scene, None, 100);
+        let verified = social.friends.find(&stored_key).expect("still a friend");
+        assert!(verified.verified_safety_number.is_some());
+        assert!(verified.key_pinned_at.is_some());
+        ctrl.events
+            .lock()
+            .unwrap()
+            .push_back(ChatUiEvent::ShowSafetyDialog);
+        ctrl.sync_scene(&mut scene, None, 200);
+        let mut texts = Vec::new();
+        collect_texts_vis(&scene, root, &mut texts);
+        assert!(texts.iter().any(|t| t.contains("Verified on")), "{texts:?}");
+
+        // Block: asks first, then the friend is gone and their key is blocked.
+        ctrl.events
+            .lock()
+            .unwrap()
+            .push_back(ChatUiEvent::DismissOverlay);
+        ctrl.events
+            .lock()
+            .unwrap()
+            .push_back(ChatUiEvent::OpenBlockConfirm(stored_key.clone()));
+        ctrl.sync_scene(&mut scene, None, 300);
+        let mut texts = Vec::new();
+        collect_texts_vis(&scene, root, &mut texts);
+        assert!(texts.iter().any(|t| t == "Block Bob?"), "{texts:?}");
+        assert!(social.friends.find(&stored_key).is_some());
+
+        ctrl.events
+            .lock()
+            .unwrap()
+            .push_back(ChatUiEvent::ConfirmBlockFriend(stored_key.clone()));
+        ctrl.sync_scene(&mut scene, None, 400);
+        assert!(social.friends.find(&stored_key).is_none());
+        assert!(social.friends.is_blocked(Some(&stored_key)));
     }
 
     #[test]

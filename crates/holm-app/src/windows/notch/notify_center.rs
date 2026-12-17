@@ -9,32 +9,41 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use holm_core::notify::{
-    BadgeCounter, ChatMessage, Download, DownloadEvent, DownloadWatcher, Messengers,
+    BadgeCounter, ChatMessage, Download, DownloadEvent, DownloadWatcher, FolderWait, Messengers,
     NotificationBadges,
 };
+use holm_core::security::SecurityGuards;
 use holm_core::settings::{AppSettings, ReadToast};
 use holm_core::system::{
-    Browsers, CallPause, Calls, DiskSpace, NetAdapter, Outage, QuietHours, Sensor, SensorUse,
+    CallPause, DiskSpace, NetAdapter, Outage, QuietHours, SensorUse,
     VpnNames,
 };
-use holm_core::tools::achievements::AchievementBook;
 use holm_core::tools::clipboard::ClipboardWipe;
 use holm_core::tools::countdown::Countdown;
 use holm_core::updates::UpdateRelease;
 use holm_platform::{
     NotificationSnapshot, PlatformServices, RemovableDrive, SensorActivity, SystemNotification,
+    UiDispatcher,
 };
 use holm_ui::display_list::Brush;
 use holm_ui::text::{TextStyle, TextTrimming};
 use holm_ui::{
-    Color32, DirtyFlags, GifPlayer, Look, MotionScheduler, NodeId, NodeKind, NotchButton,
-    NotchButtonContent, Scene, TextureStore, UpdateBadge,
+    BatteryGlyph, Color32, DirtyFlags, GifPlayer, Look, MotionScheduler, NodeId, NodeKind, NotchButton,
+    NotchButtonContent, Scene, TextureId, TextureStore, UpdateBadge,
 };
 use jiff::{SignedDuration, Timestamp};
 use taffy::prelude::*;
 
 use crate::windows::notch::ai_wings::{FittedPill, set_text_color, wire_notch_button};
+use crate::l10n::L10n;
 use crate::windows::notch::home::clear_children;
+
+/// Handy's purple: the dictation pill's dot and microphone.
+const DICTATION_PURPLE: Color32 = Color32(0xFF9B_8CFF);
+
+/// `PulseNotch` defaults for a peek, and the softer one for a volume step.
+pub const PULSE_PEEK: (f64, f64, f64) = (28.0, 16.0, 0.08);
+pub const PULSE_VOLUME: (f64, f64, f64) = (16.0, 10.0, 0.04);
 
 /// Maximum remembered read toast IDs (`Inbox.ReadCap = 256` in C#).
 pub const INBOX_READ_CAP: usize = 256;
@@ -44,6 +53,9 @@ pub const BADGE_POP_SECONDS: f64 = 1.5;
 
 /// Default auto-dismiss timeout for `ShowPeek` / `ShowMessage` (`3.6s`).
 pub const POPUP_TIMEOUT_SECONDS: f64 = 3.6;
+
+/// A message stays out long enough to read a line (`ShowMessage`: 5 s).
+pub const MESSAGE_SECONDS: f64 = 5.0;
 
 /// Volume OSD auto-dismiss timeout (`1.6s`).
 pub const VOLUME_TIMEOUT_SECONDS: f64 = 1.6;
@@ -59,13 +71,18 @@ pub mod notify_timers {
     pub const CLIP_WIPE: u64 = 104;
     pub const OUTAGE_GRACE: u64 = 105;
     pub const TASK_AUTO_HIDE: u64 = 106;
+    /// A messenger's badge went up: its count pops out 1.5 s later (`Inbox._badgePop`).
+    pub const BADGE_COUNT_POP: u64 = 107;
 }
 
-/// Entry in the unified notification inbox (`Holm.App/Inbox.cs`).
+/// Entry in the unified notification inbox (`Holm.App/Inbox.cs`): one unread message, or the
+/// count of a messenger's badge that no notification explains (`is_badge`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InboxItem {
     pub id: String,
     pub toast_id: Option<u32>,
+    /// The messenger's key (`whatsapp`, …), or another app's id or name.
+    pub app: String,
     pub app_id: String,
     pub app_name: String,
     pub title: String,
@@ -73,27 +90,45 @@ pub struct InboxItem {
     pub count: u32,
     pub time: Timestamp,
     pub is_badge: bool,
+    /// From a browser: the messenger's site, opened instead of the app.
+    pub site: Option<String>,
 }
 
-/// Pure notification + badge aggregator matching `Holm.App/Inbox.cs`.
-#[derive(Debug, Clone)]
+/// What one look at the system's notifications changed (`Changed` and `OtherArrived` in C#).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct InboxUpdate {
+    /// The list of unread messages changed.
+    pub changed: bool,
+    /// A message that just came in and pops out.
+    pub arrived: Option<ChatMessage>,
+    /// Another app's notification (every app on): the newest of a burst. It only pops out.
+    pub other: Option<ChatMessage>,
+}
+
+/// Which messages are unread (`Holm.App/Inbox.cs`). A notification counts as unread until you
+/// look at its app or click it in the notch; a messenger's icon badge adds the messages it has no
+/// notification for, and its rising number pops out as "1 unread message" when no notification
+/// says more. Nothing is ever removed or changed in the system.
+#[derive(Debug, Clone, Default)]
 pub struct Inbox {
     read_order: VecDeque<u32>,
     read_set: HashSet<u32>,
-    seen_toasts: HashMap<u32, SystemNotification>,
+    /// `None`: a notification from another app.
+    seen: HashMap<u32, Option<ChatMessage>>,
     watching_since: Option<Timestamp>,
-    app_ids_by_name: HashMap<String, String>,
-    raw_toasts: Vec<SystemNotification>,
-    raw_badges: HashMap<String, String>,
-    prev_revisions: HashMap<String, String>,
-    seeded: bool,
+    app_ids: HashMap<String, String>,
+    counts: HashMap<String, BadgeCounter>,
+    count_times: HashMap<String, Timestamp>,
+    badge_revisions: HashMap<String, String>,
+    pending_badge_pops: HashSet<String>,
+    badge_pop_due: bool,
+    /// Unread notifications, oldest first.
+    toasts: Vec<ChatMessage>,
+    /// Unread messages of the messengers that are switched on, oldest first.
+    messages: Vec<ChatMessage>,
     items: Vec<InboxItem>,
-    pub badge_total: u32,
-    pub other_arrived: bool,
-    pub other_summary: String,
 }
 
-/// Converts a `jiff::Timestamp` to .NET `DateTimeOffset.UtcTicks` (100ns ticks since 0001-01-01).
 pub fn is_messenger_popup_muted(app_id: &str, app_name: &str, settings: &AppSettings) -> bool {
     if !settings.teams_popups
         && (Messengers::is_teams(Some(app_id)) || Messengers::is_teams(Some(app_name)))
@@ -104,34 +139,23 @@ pub fn is_messenger_popup_muted(app_id: &str, app_name: &str, settings: &AppSett
         && (Messengers::is_spotify(Some(app_id)) || Messengers::is_spotify(Some(app_name)))
 }
 
+/// Converts a `jiff::Timestamp` to .NET `DateTimeOffset.UtcTicks` (100ns ticks since 0001-01-01).
 pub fn timestamp_to_dotnet_ticks(ts: Timestamp) -> i64 {
     const UNIX_EPOCH_DOTNET_TICKS: i64 = 621_355_968_000_000_000;
     UNIX_EPOCH_DOTNET_TICKS + ts.as_second() * 10_000_000 + (ts.subsec_nanosecond() as i64) / 100
 }
 
-impl Default for Inbox {
-    fn default() -> Self {
-        Self::new()
+fn receipt_of(message: &ChatMessage) -> ReadToast {
+    ReadToast {
+        id: message.id,
+        app: message.app.clone(),
+        utc_ticks: timestamp_to_dotnet_ticks(message.time),
     }
 }
 
 impl Inbox {
     pub fn new() -> Self {
-        Self {
-            read_order: VecDeque::new(),
-            read_set: HashSet::new(),
-            seen_toasts: HashMap::new(),
-            watching_since: None,
-            app_ids_by_name: HashMap::new(),
-            raw_toasts: Vec::new(),
-            raw_badges: HashMap::new(),
-            prev_revisions: HashMap::new(),
-            seeded: false,
-            items: Vec::new(),
-            badge_total: 0,
-            other_arrived: false,
-            other_summary: String::new(),
-        }
+        Self::default()
     }
 
     pub fn start_watching(&mut self, since: Timestamp) {
@@ -142,396 +166,402 @@ impl Inbox {
         self.watching_since
     }
 
+    /// Watching stopped: forget everything.
     pub fn reset(&mut self) {
-        self.read_order.clear();
-        self.read_set.clear();
-        self.seen_toasts.clear();
-        self.watching_since = None;
-        self.app_ids_by_name.clear();
-        self.raw_toasts.clear();
-        self.raw_badges.clear();
-        self.prev_revisions.clear();
-        self.seeded = false;
-        self.items.clear();
-        self.badge_total = 0;
-        self.other_arrived = false;
-        self.other_summary.clear();
+        *self = Self::default();
     }
 
-    fn toast_app_key(t: &SystemNotification) -> String {
-        let app_id = t.app_id.as_deref().unwrap_or("");
-        let app_name = t.app_name.as_deref().unwrap_or(app_id);
-        Messengers::for_app(t.app_id.as_deref(), t.app_name.as_deref())
-            .map(|m| m.key.to_string())
-            .unwrap_or_else(|| app_name.to_string())
+    /// Whether a messenger is switched on: neither its key nor its name is in `muted`.
+    fn shown(app: &str, muted: &[String]) -> bool {
+        let name = Messengers::get(app).map(|m| m.name);
+        !muted.iter().map(|m| m.trim()).any(|m| {
+            !m.is_empty() && (m.eq_ignore_ascii_case(app) || name.is_some_and(|n| m.eq_ignore_ascii_case(n)))
+        })
     }
 
-    fn toast_same_content(a: &SystemNotification, b: &SystemNotification) -> bool {
-        a.app_id == b.app_id
-            && a.app_name == b.app_name
-            && a.time == b.time
-            && a.lines == b.lines
-    }
-
-    fn unmark_read_toast(&mut self, tid: u32) {
-        if self.read_set.remove(&tid) {
-            self.read_order.retain(|&id| id != tid);
-        }
-    }
-
-    pub fn apply(
+    /// Takes one look at the system's notifications and badges (`Apply`); `saved_read` are the
+    /// receipts of messages read before a restart.
+    pub fn apply_snapshot(
         &mut self,
         snap: &NotificationSnapshot,
         every_app: bool,
-        excluded_apps: &[String],
-        retains_across_restarts: bool,
-    ) -> bool {
-        self.apply_with_saved_read(
-            snap,
-            every_app,
-            excluded_apps,
-            retains_across_restarts,
-            &[],
-        )
-        .0
-    }
-
-    /// Applies `snap` using `watching_since` (if set via `start_watching`) and `saved_read` receipts
-    /// (`ReadToast`), clearing read suppression whenever an existing toast ID is reused with new
-    /// content or time (`CheckNotificationRestart` parity). Returns `(arrived, latest_popped_item)`.
-    pub fn apply_with_saved_read(
-        &mut self,
-        snap: &NotificationSnapshot,
-        every_app: bool,
-        excluded_apps: &[String],
-        retains_across_restarts: bool,
+        muted: &[String],
         saved_read: &[ReadToast],
-    ) -> (bool, Option<InboxItem>) {
-        let mut arrived = false;
-        let mut latest_summary = String::new();
-        let mut popped_item: Option<InboxItem> = None;
-
+    ) -> InboxUpdate {
+        let mut update = InboxUpdate::default();
+        let mut arrived = None;
         if let Some(toasts) = snap.toasts.as_ref() {
-            let present: HashSet<u32> = toasts.iter().map(|t| t.id).collect();
-            if let Some(watching_since) = self.watching_since {
-                for t in toasts {
-                    let app_id = t.app_id.as_deref().unwrap_or("");
-                    let app_name = t.app_name.as_deref().unwrap_or(app_id);
-                    let app_key = Self::toast_app_key(t);
-                    if let Some(id) = t.app_id.as_ref() {
-                        if let Some(m) = Messengers::for_app(Some(id), t.app_name.as_deref()) {
-                            self.app_ids_by_name.insert(m.key.to_string(), id.clone());
-                        }
-                        if let Some(name) = t.app_name.as_ref() {
-                            self.app_ids_by_name
-                                .insert(name.to_ascii_lowercase(), id.clone());
-                        }
-                    }
-
-                    let prev = self.seen_toasts.get(&t.id).cloned();
-                    let seen = prev.is_some();
-                    let changed = prev
-                        .as_ref()
-                        .is_some_and(|old| !Self::toast_same_content(old, t));
-                    if !seen || changed {
-                        self.seen_toasts.insert(t.id, t.clone());
-                        self.unmark_read_toast(t.id);
-                        let ticks = timestamp_to_dotnet_ticks(t.time);
-                        let saved_match = !seen
-                            && saved_read.iter().any(|r| {
-                                r.id == t.id
-                                    && r.app.eq_ignore_ascii_case(&app_key)
-                                    && r.utc_ticks == ticks
-                            });
-                        if saved_match {
-                            self.record_read_toast(t.id);
-                        } else {
-                            let shown = every_app
-                                || Messengers::for_app(t.app_id.as_deref(), t.app_name.as_deref())
-                                    .is_some();
-                            let live = t.time >= watching_since;
-                            if live && shown && !Self::is_excluded(app_id, app_name, excluded_apps)
-                            {
-                                arrived = true;
-                                let title = t
-                                    .lines
-                                    .first()
-                                    .cloned()
-                                    .unwrap_or_else(|| app_name.to_string());
-                                let body = if t.lines.len() > 1 {
-                                    t.lines[1..].join(" · ")
-                                } else {
-                                    String::new()
-                                };
-                                latest_summary = if title.is_empty() {
-                                    app_name.to_string()
-                                } else {
-                                    format!("{app_name}: {title}")
-                                };
-                                if popped_item
-                                    .as_ref()
-                                    .is_none_or(|cur| t.time >= cur.time)
-                                {
-                                    popped_item = Some(InboxItem {
-                                        id: format!("toast:{}", t.id),
-                                        toast_id: Some(t.id),
-                                        app_id: app_id.to_string(),
-                                        app_name: app_name.to_string(),
-                                        title,
-                                        body,
-                                        count: 1,
-                                        time: t.time,
-                                        is_badge: false,
-                                    });
-                                }
-                            }
-                        }
-                    }
-                }
-                self.seen_toasts.retain(|id, _| present.contains(id));
-                let retained_ids: Vec<u32> = self
-                    .read_order
-                    .iter()
-                    .copied()
-                    .filter(|id| present.contains(id))
-                    .collect();
-                self.read_order = retained_ids.into_iter().collect();
-                self.read_set.retain(|id| present.contains(id));
-            } else if !self.seeded && retains_across_restarts {
-                for t in toasts {
-                    self.seen_toasts.insert(t.id, t.clone());
-                    self.record_read_toast(t.id);
-                }
-            } else {
-                for t in toasts {
-                    if let (Some(name), Some(id)) = (t.app_name.as_ref(), t.app_id.as_ref()) {
-                        self.app_ids_by_name
-                            .insert(name.to_ascii_lowercase(), id.clone());
-                    }
-                    let prev = self.seen_toasts.get(&t.id).cloned();
-                    let is_known_prev = self.raw_toasts.iter().any(|old| old.id == t.id);
-                    let changed = prev
-                        .as_ref()
-                        .is_some_and(|old| !Self::toast_same_content(old, t));
-                    if changed {
-                        self.unmark_read_toast(t.id);
-                    }
-                    self.seen_toasts.insert(t.id, t.clone());
-                    if (!is_known_prev || changed) && !self.read_set.contains(&t.id) {
-                        let app_id = t.app_id.as_deref().unwrap_or("");
-                        let app_name = t.app_name.as_deref().unwrap_or(app_id);
-                        if !Self::is_excluded(app_id, app_name, excluded_apps) {
-                            arrived = true;
-                            let title = t.lines.first().cloned().unwrap_or_default();
-                            latest_summary = if title.is_empty() {
-                                app_name.to_string()
-                            } else {
-                                format!("{app_name}: {title}")
-                            };
-                        }
-                    }
-                }
-            }
-            self.raw_toasts = toasts.clone();
+            (arrived, update.other) = self.read_toasts(toasts, every_app, muted, saved_read);
         }
-
-        if let Some(badges) = snap.badges.as_ref() {
-            for (app, glyph) in badges {
-                let next_count = glyph.trim().parse::<i32>().unwrap_or(0).max(0);
-                let prev_count = self
-                    .raw_badges
-                    .get(app)
-                    .and_then(|g| g.trim().parse::<i32>().ok())
-                    .unwrap_or(0)
-                    .max(0);
-                if next_count > prev_count && !Self::is_excluded(app, app, excluded_apps) {
-                    arrived = true;
-                    if latest_summary.is_empty() {
-                        latest_summary = format!("{app} ({next_count})");
-                    }
-                }
-            }
-            self.raw_badges = badges.clone();
+        if let Some(badges) = snap.badges.as_ref()
+            && Messengers::all().iter().any(|m| Self::shown(m.key, muted))
+        {
+            self.read_badges(badges, arrived.as_ref(), snap.revisions.as_ref(), muted);
         }
-
-        if let Some(revisions) = snap.revisions.as_ref() {
-            if self.seeded {
-                for (app, rev) in revisions {
-                    let changed = self
-                        .prev_revisions
-                        .get(app)
-                        .is_some_and(|old| old != rev)
-                        || (!self.prev_revisions.contains_key(app) && !rev.is_empty());
-                    if changed && !Self::is_excluded(app, app, excluded_apps) {
-                        arrived = true;
-                        if latest_summary.is_empty() {
-                            latest_summary = app.clone();
-                        }
-                    }
-                }
-            }
-            self.prev_revisions = revisions.clone();
-        }
-
-        self.seeded = true;
-        self.rebuild_items(every_app, excluded_apps);
-        if arrived {
-            self.other_arrived = true;
-            if !latest_summary.is_empty() {
-                self.other_summary = latest_summary;
-            }
-        }
-        (arrived, popped_item)
+        (update.changed, update.arrived) = self.publish(arrived, false, muted);
+        update
     }
 
-    pub fn refilter(&mut self, every_app: bool, excluded_apps: &[String]) {
-        self.rebuild_items(every_app, excluded_apps);
+    /// [`Self::apply_snapshot`] without read receipts: whether anything new arrived.
+    pub fn apply(&mut self, snap: &NotificationSnapshot, every_app: bool, muted: &[String]) -> bool {
+        let update = self.apply_snapshot(snap, every_app, muted, &[]);
+        update.arrived.is_some() || update.other.is_some()
     }
 
-    /// Marks all notifications matching `app_key` (messenger key, `app_name`, or `app_id`) read
-    /// and optionally appends minimal `ReadToast` receipts (`id`, `app`, `utc_ticks`) without
-    /// persisting sender/message text (`CheckNotificationRestart` parity).
-    pub fn mark_app_read(
+    fn read_toasts(
         &mut self,
-        app_key: &str,
+        all: &[SystemNotification],
         every_app: bool,
-        excluded_apps: &[String],
-        mut saved_read: Option<&mut Vec<ReadToast>>,
-    ) -> bool {
-        let mut changed = false;
-        let toasts = self.raw_toasts.clone();
-        for t in &toasts {
-            let key = Self::toast_app_key(t);
-            let app_id = t.app_id.as_deref().unwrap_or("");
-            let app_name = t.app_name.as_deref().unwrap_or("");
-            if key.eq_ignore_ascii_case(app_key)
-                || app_id.eq_ignore_ascii_case(app_key)
-                || app_name.eq_ignore_ascii_case(app_key)
+        muted: &[String],
+        saved_read: &[ReadToast],
+    ) -> (Option<ChatMessage>, Option<ChatMessage>) {
+        let mut unread = Vec::new();
+        let mut present = HashSet::new();
+        let (mut arrived, mut other): (Option<ChatMessage>, Option<ChatMessage>) = (None, None);
+        for n in all {
+            let id = n.id;
+            present.insert(id);
+            let app_id = n.app_id.as_deref().filter(|a| !a.is_empty());
+            let name = if app_id.is_none() { n.app_name.as_deref() } else { None };
+            let latest = Messengers::parse(app_id, name, n.lines.iter().map(|l| Some(l.as_str())), id, n.time);
+            let live = self.watching_since.is_some_and(|since| n.time >= since);
+            if latest.is_none()
+                && every_app
+                && live
+                && !self.seen.contains_key(&id)
+                && let Some(any) = Self::pop(app_id, n.app_name.as_deref(), &n.lines, id, n.time)
+                && other.as_ref().is_none_or(|o| any.time >= o.time)
             {
-                if !self.read_set.contains(&t.id) {
-                    changed = true;
-                }
-                self.record_read_toast(t.id);
-                if let Some(ref mut list) = saved_read {
-                    let receipt = ReadToast {
-                        id: t.id,
-                        app: key,
-                        utc_ticks: timestamp_to_dotnet_ticks(t.time),
-                    };
-                    if !list.contains(&receipt) {
-                        list.push(receipt);
-                        if list.len() > INBOX_READ_CAP {
-                            let drop_count = list.len() - INBOX_READ_CAP;
-                            list.drain(0..drop_count);
-                        }
+                other = Some(any);
+            }
+            let previous = self.seen.get(&id).cloned();
+            let seen = previous.is_some();
+            let mut message = previous.flatten();
+            let same = |a: &ChatMessage, b: &ChatMessage| {
+                a.app == b.app && a.time == b.time && a.title == b.title && a.text == b.text
+            };
+            let differs = !seen
+                || match (&latest, &message) {
+                    (Some(a), Some(b)) => !same(a, b),
+                    (None, None) => false,
+                    _ => true,
+                };
+            if differs {
+                self.seen.insert(id, latest.clone());
+                // The system can replace an existing notification using the same id.
+                self.unmark_read_toast(id);
+                message = latest;
+                if let Some(m) = message.as_ref() {
+                    // A browser's id doesn't open the messenger.
+                    if m.site.is_none() && SecurityGuards::is_safe_app_id(app_id) {
+                        self.app_ids.insert(m.app.clone(), app_id.unwrap_or_default().to_string());
+                    }
+                    // The notification center may arrive after one or more badge-only snapshots.
+                    let receipt = receipt_of(m);
+                    if !seen
+                        && saved_read.iter().any(|r| {
+                            r.id == receipt.id
+                                && r.app.eq_ignore_ascii_case(&receipt.app)
+                                && r.utc_ticks == receipt.utc_ticks
+                        })
+                    {
+                        self.record_read_toast(id);
+                    } else if live
+                        && Self::shown(&m.app, muted)
+                        && arrived.as_ref().is_none_or(|a| m.time >= a.time)
+                    {
+                        arrived = Some(m.clone());
                     }
                 }
             }
+            if let Some(m) = message
+                && !self.read_set.contains(&id)
+            {
+                unread.push(m);
+            }
         }
-        let badge_keys: Vec<String> = self
-            .raw_badges
-            .keys()
-            .filter(|k| {
-                k.eq_ignore_ascii_case(app_key)
-                    || Messengers::for_app(Some(k.as_str()), Some(k.as_str()))
-                        .is_some_and(|m| m.key.eq_ignore_ascii_case(app_key))
-            })
+        self.seen.retain(|id, _| present.contains(id));
+        self.read_set.retain(|id| present.contains(id));
+        self.read_order.retain(|id| present.contains(id));
+        // The system can expire a notification while its message is still unread: keep it until
+        // the messenger is opened or its row is clicked.
+        unread.extend(
+            self.toasts
+                .iter()
+                .filter(|m| !present.contains(&m.id) && !self.read_set.contains(&m.id))
+                .cloned(),
+        );
+        unread.retain(|m| !self.read_set.contains(&m.id));
+        unread.sort_by_key(|m| m.time);
+        self.toasts = unread;
+        (arrived, other)
+    }
+
+    fn read_badges(
+        &mut self,
+        badges: &HashMap<String, String>,
+        arrived: Option<&ChatMessage>,
+        revisions: Option<&HashMap<String, String>>,
+        muted: &[String],
+    ) {
+        let now = Timestamp::now();
+        for app in Messengers::all().iter().filter(|a| Self::shown(a.key, muted)) {
+            let key = app.key;
+            let of_app = |id: &str| Messengers::for_app(Some(id), None).is_some_and(|m| m.key == key);
+            let count = match NotificationBadges::count_for(badges.iter(), app) {
+                Some(count) => count,
+                // A badge row can go when an app clears its count. A glyph carries no number:
+                // keep waiting for one.
+                None if badges.keys().any(|id| of_app(id)) || !self.counts.contains_key(key) => {
+                    continue;
+                }
+                None => 0,
+            };
+            if !self.app_ids.contains_key(key)
+                && let Some(badge_id) = badges
+                    .keys()
+                    .filter(|id| of_app(id) && SecurityGuards::is_safe_app_id(Some(id)))
+                    .min()
+            {
+                self.app_ids.insert(key.to_string(), badge_id.clone());
+            }
+            let revision = revisions.map_or_else(String::new, |all| {
+                let mut parts: Vec<(&String, &String)> = all.iter().filter(|(id, _)| of_app(id)).collect();
+                parts.sort_by_key(|(id, _)| id.to_lowercase());
+                parts.iter().map(|(id, rev)| format!("{id}:{rev}")).collect::<Vec<_>>().join("|")
+            });
+            let refreshed = !revision.is_empty()
+                && self.badge_revisions.get(key).is_some_and(|previous| *previous != revision);
+            if !revision.is_empty() {
+                self.badge_revisions.insert(key.to_string(), revision);
+            } else if count == 0 {
+                self.badge_revisions.remove(key);
+            }
+            let counter = self.counts.entry(key.to_string()).or_default();
+            let before = counter.count();
+            let up = counter.update(count, refreshed);
+            if before.is_none() || up {
+                self.count_times.insert(key.to_string(), now);
+            }
+            if before.is_some_and(|b| b > 0) && count == 0 {
+                self.mark_toasts_read(Some(key), None);
+                self.pending_badge_pops.remove(key);
+            }
+            if arrived.is_some_and(|a| a.app == key) {
+                self.pending_badge_pops.remove(key);
+            } else if up {
+                // An app's number went up: wait a moment for its notification, which says who
+                // wrote what.
+                self.pending_badge_pops.insert(key.to_string());
+                self.badge_pop_due = true;
+            }
+        }
+    }
+
+    /// Whether a badge number went up since the last call: the window waits 1.5 s, then calls
+    /// [`Self::pop_badge_count`].
+    pub fn take_badge_pop_due(&mut self) -> bool {
+        std::mem::take(&mut self.badge_pop_due)
+    }
+
+    /// The wait after a badge went up is over: its "1 unread message" pops out unless a
+    /// notification came in meanwhile.
+    pub fn pop_badge_count(&mut self, muted: &[String]) -> InboxUpdate {
+        let (changed, arrived) = self.publish(None, true, muted);
+        InboxUpdate {
+            changed,
+            arrived,
+            other: None,
+        }
+    }
+
+    /// You've seen them (the app is in front, or you clicked them): clears that app's messages,
+    /// or all with `None` (`MarkRead`), and keeps receipts in `saved_read`. Returns whether the
+    /// list changed and whether `saved_read` did.
+    pub fn mark_read(
+        &mut self,
+        app: Option<&str>,
+        muted: &[String],
+        saved_read: Option<&mut Vec<ReadToast>>,
+    ) -> (bool, bool) {
+        let (mut any, saved) = self.mark_toasts_read(app, saved_read);
+        for (key, counter) in self.counts.iter_mut().filter(|(k, _)| app.is_none_or(|a| a == k.as_str())) {
+            if counter.unread() > 0 {
+                counter.mark_seen();
+                any = true;
+            }
+            self.pending_badge_pops.remove(key);
+        }
+        if any {
+            self.publish(None, false, muted);
+        }
+        (any, saved)
+    }
+
+    fn mark_toasts_read(&mut self, app: Option<&str>, mut saved_read: Option<&mut Vec<ReadToast>>) -> (bool, bool) {
+        let (mut any, mut save) = (false, false);
+        let hits: Vec<ChatMessage> = self
+            .toasts
+            .iter()
+            .filter(|m| app.is_none_or(|a| m.app == a))
             .cloned()
             .collect();
-        for k in badge_keys {
-            self.raw_badges.remove(&k);
-            changed = true;
-        }
-        self.rebuild_items(every_app, excluded_apps);
-        changed
-    }
-
-    fn push_saved_read(list: &mut Vec<ReadToast>, t: &SystemNotification) -> bool {
-        let receipt = ReadToast {
-            id: t.id,
-            app: Self::toast_app_key(t),
-            utc_ticks: timestamp_to_dotnet_ticks(t.time),
-        };
-        if !list.contains(&receipt) {
-            list.push(receipt);
-            if list.len() > INBOX_READ_CAP {
-                let drop_count = list.len() - INBOX_READ_CAP;
-                list.drain(0..drop_count);
-            }
-            true
-        } else {
-            false
-        }
-    }
-
-    pub fn mark_read(&mut self, id: &str, every_app: bool, excluded_apps: &[String]) {
-        let _ = self.mark_read_and_save(id, every_app, excluded_apps, None);
-    }
-
-    pub fn mark_read_and_save(
-        &mut self,
-        id: &str,
-        every_app: bool,
-        excluded_apps: &[String],
-        mut saved_read: Option<&mut Vec<ReadToast>>,
-    ) -> bool {
-        let mut saved_changed = false;
-        if let Some(rest) = id.strip_prefix("toast:") {
-            if let Ok(tid) = rest.parse::<u32>() {
-                self.record_read_toast(tid);
-                if let Some(ref mut list) = saved_read
-                    && let Some(t) = self.raw_toasts.iter().find(|t| t.id == tid)
-                {
-                    saved_changed = Self::push_saved_read(list, t);
+        for message in &hits {
+            self.record_read_toast(message.id);
+            any = true;
+            if let Some(list) = saved_read.as_deref_mut() {
+                let receipt = receipt_of(message);
+                if !list.contains(&receipt) {
+                    list.push(receipt);
+                    save = true;
                 }
             }
-        } else if let Some(app) = id.strip_prefix("badge:") {
-            self.raw_badges.remove(app);
         }
-        self.rebuild_items(every_app, excluded_apps);
-        saved_changed
+        if save && let Some(list) = saved_read {
+            let over = list.len().saturating_sub(INBOX_READ_CAP);
+            list.drain(0..over);
+        }
+        let read = &self.read_set;
+        self.toasts.retain(|m| !read.contains(&m.id));
+        (any, save)
     }
 
-    pub fn clear_all(&mut self, every_app: bool, excluded_apps: &[String]) {
-        let _ = self.clear_all_and_save(every_app, excluded_apps, None);
+    /// A messenger was switched on or off.
+    pub fn refilter(&mut self, muted: &[String]) -> bool {
+        self.publish(None, false, muted).0
     }
 
-    pub fn clear_all_and_save(
+    /// Builds the list from unread notifications and numeric badges (`Publish`). Returns whether
+    /// it changed, and the message that pops out.
+    fn publish(
         &mut self,
-        every_app: bool,
-        excluded_apps: &[String],
-        mut saved_read: Option<&mut Vec<ReadToast>>,
-    ) -> bool {
-        let mut saved_changed = false;
-        let toasts = self.raw_toasts.clone();
-        for t in &toasts {
-            self.record_read_toast(t.id);
-            if let Some(ref mut list) = saved_read
-                && Self::push_saved_read(list, t)
-            {
-                saved_changed = true;
+        mut arrived: Option<ChatMessage>,
+        pop_badge_count: bool,
+        muted: &[String],
+    ) -> (bool, Option<ChatMessage>) {
+        let mut list: Vec<ChatMessage> = self
+            .toasts
+            .iter()
+            .filter(|m| Self::shown(&m.app, muted))
+            .cloned()
+            .collect();
+        let mut count_messages = Vec::new();
+        for app in Messengers::all().iter().filter(|a| Self::shown(a.key, muted)) {
+            let from_badge = self.counts.get(app.key).map_or(0, BadgeCounter::unread);
+            let with_text = list.iter().filter(|m| m.app == app.key).count() as i32;
+            if from_badge > with_text {
+                let text = if from_badge == 1 {
+                    L10n::t("1 unread message")
+                } else {
+                    L10n::format_str("{0} unread messages", &[from_badge.to_string().as_str()])
+                };
+                let count_only = ChatMessage {
+                    id: 0,
+                    app: app.key.to_string(),
+                    title: app.name.to_string(),
+                    text,
+                    time: self.count_times.get(app.key).copied().unwrap_or_else(Timestamp::now),
+                    count_only: true,
+                    count: from_badge - with_text,
+                    site: None,
+                };
+                count_messages.push(count_only.clone());
+                list.push(count_only);
             }
         }
-        self.raw_badges.clear();
-        self.other_arrived = false;
-        self.other_summary.clear();
-        self.rebuild_items(every_app, excluded_apps);
-        saved_changed
+        list.sort_by_key(|m| m.time);
+        if pop_badge_count {
+            arrived = count_messages
+                .into_iter()
+                .filter(|m| self.pending_badge_pops.contains(&m.app))
+                .max_by_key(|m| m.time);
+            self.pending_badge_pops.clear();
+        }
+        let changed = arrived.is_some()
+            || list.len() != self.messages.len()
+            || list.iter().zip(&self.messages).any(|(a, b)| {
+                a.id != b.id || a.app != b.app || a.count != b.count || a.count_only != b.count_only
+            });
+        self.messages = list;
+        let mut items: Vec<InboxItem> = self.messages.iter().map(|m| self.item_of(m)).collect();
+        items.reverse();
+        self.items = items;
+        (changed, arrived)
     }
 
+    /// The pop-out for any app's notification: its first line as the title, the rest as the text.
+    pub fn pop(
+        app_id: Option<&str>,
+        name: Option<&str>,
+        lines: &[String],
+        id: u32,
+        time: Timestamp,
+    ) -> Option<ChatMessage> {
+        let words: Vec<&str> = lines.iter().map(|l| l.trim()).filter(|l| !l.is_empty()).collect();
+        let name = name.filter(|n| !n.trim().is_empty());
+        let app = app_id.filter(|a| !a.trim().is_empty()).or(name)?;
+        let title = words.first().copied().or(name)?.to_string();
+        let mut text = words.iter().skip(1).copied().collect::<Vec<_>>().join(" · ");
+        if text.chars().count() > 200 {
+            text = text.chars().take(200).collect::<String>() + "…";
+        }
+        Some(ChatMessage {
+            id,
+            app: app.to_string(),
+            title,
+            text,
+            time,
+            count_only: false,
+            count: 1,
+            site: None,
+        })
+    }
+
+    /// The row or pop-out for a message.
+    pub fn item_of(&self, m: &ChatMessage) -> InboxItem {
+        InboxItem {
+            id: if m.count_only {
+                format!("badge:{}", m.app)
+            } else {
+                format!("toast:{}", m.id)
+            },
+            toast_id: (!m.count_only).then_some(m.id),
+            app: m.app.clone(),
+            app_id: self.app_id_of(&m.app).unwrap_or(&m.app).to_string(),
+            app_name: Messengers::get(&m.app).map_or_else(|| m.app.clone(), |a| a.name.to_string()),
+            title: m.title.clone(),
+            body: m.text.clone(),
+            count: m.count.max(1) as u32,
+            time: m.time,
+            is_badge: m.count_only,
+            site: m.site.clone(),
+        }
+    }
+
+    /// Unread messages, oldest first.
+    pub fn messages(&self) -> &[ChatMessage] {
+        &self.messages
+    }
+
+    /// Whether `app` has unread messages.
+    pub fn has_messages_of(&self, app: &str) -> bool {
+        self.messages.iter().any(|m| m.app == app)
+    }
+
+    /// The number of unread messages (`UnreadCount`).
     pub fn unread_count(&self) -> usize {
-        let toast_count = self.items.iter().filter(|i| !i.is_badge).count();
-        toast_count + self.badge_total as usize
+        self.messages.iter().map(|m| m.count.max(0) as usize).sum()
     }
 
+    /// Unread messages, newest first.
     pub fn items(&self) -> &[InboxItem] {
         &self.items
     }
 
-    pub fn app_id_of(&self, name_or_id: &str) -> Option<&str> {
-        self.app_ids_by_name
-            .get(&name_or_id.to_ascii_lowercase())
-            .map(String::as_str)
+    /// The app id the system reported for a messenger's notifications or badge, for its logo
+    /// and to open it.
+    pub fn app_id_of(&self, app: &str) -> Option<&str> {
+        self.app_ids.get(app).map(String::as_str)
     }
 
     pub fn is_read_toast(&self, tid: u32) -> bool {
@@ -540,6 +570,12 @@ impl Inbox {
 
     pub fn remembered_read_count(&self) -> usize {
         self.read_order.len()
+    }
+
+    fn unmark_read_toast(&mut self, tid: u32) {
+        if self.read_set.remove(&tid) {
+            self.read_order.retain(|&id| id != tid);
+        }
     }
 
     fn record_read_toast(&mut self, tid: u32) {
@@ -552,83 +588,26 @@ impl Inbox {
             }
         }
     }
+}
 
-    fn is_excluded(app_id: &str, app_name: &str, excluded_apps: &[String]) -> bool {
-        excluded_apps.iter().any(|ex| {
-            let ex_t = ex.trim();
-            !ex_t.is_empty()
-                && (ex_t.eq_ignore_ascii_case(app_id) || ex_t.eq_ignore_ascii_case(app_name))
-        })
-    }
+/// One app's messages in the open notch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MessageGroup {
+    pub app: String,
+    pub title: String,
+    pub text: String,
+    pub count: i32,
+    pub latest_time: Timestamp,
+    /// The newest message with text, else the newest: what the row shows and opens.
+    pub display: InboxItem,
+}
 
-    fn rebuild_items(&mut self, every_app: bool, excluded_apps: &[String]) {
-        let mut out = Vec::new();
-        let mut total_badges: u32 = 0;
-
-        for t in &self.raw_toasts {
-            if self.read_set.contains(&t.id) {
-                continue;
-            }
-            let app_id = t.app_id.clone().unwrap_or_default();
-            let app_name = t
-                .app_name
-                .clone()
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| app_id.clone());
-            if !every_app && Messengers::for_app(Some(&app_id), Some(&app_name)).is_none() {
-                continue;
-            }
-            if Self::is_excluded(&app_id, &app_name, excluded_apps) {
-                continue;
-            }
-            let title = t.lines.first().cloned().unwrap_or_else(|| app_name.clone());
-            let body = if t.lines.len() > 1 {
-                t.lines[1..].join(" · ")
-            } else {
-                String::new()
-            };
-            out.push(InboxItem {
-                id: format!("toast:{}", t.id),
-                toast_id: Some(t.id),
-                app_id,
-                app_name,
-                title,
-                body,
-                count: 1,
-                time: t.time,
-                is_badge: false,
-            });
-        }
-
-        for (app, glyph) in &self.raw_badges {
-            if Self::is_excluded(app, app, excluded_apps) {
-                continue;
-            }
-            if !every_app && Messengers::for_app(Some(app), Some(app)).is_none() {
-                continue;
-            }
-            let cnt = glyph.trim().parse::<i32>().unwrap_or(0).max(0) as u32;
-            if cnt == 0 && glyph.trim().is_empty() {
-                continue;
-            }
-            let display_cnt = cnt.max(1);
-            total_badges = total_badges.saturating_add(display_cnt);
-            out.push(InboxItem {
-                id: format!("badge:{app}"),
-                toast_id: None,
-                app_id: app.clone(),
-                app_name: app.clone(),
-                title: format!("{app} ({display_cnt})"),
-                body: String::from("Unread badge"),
-                count: display_cnt,
-                time: Timestamp::now(),
-                is_badge: true,
-            });
-        }
-
-        out.sort_by_key(|a| std::cmp::Reverse(a.time));
-        self.items = out;
-        self.badge_total = total_badges;
+/// A badge count, at most "99+".
+fn count_text(count: usize) -> String {
+    if count > 99 {
+        "99+".to_string()
+    } else {
+        count.to_string()
     }
 }
 
@@ -636,10 +615,13 @@ impl Inbox {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NotifyAction {
     OpenApp(String),
+    /// A message row was clicked: open its app or site and mark the app read (`OpenMessage`).
+    OpenMessage(InboxItem),
+    /// A row's close button: that app's messages are read.
+    MarkAppRead(String),
     RevealPath(PathBuf),
     OpenStorage,
     DismissPopup,
-    MarkItemRead(String),
     ClearAllNotifications,
     EjectDrive(String),
     ToggleMicMute,
@@ -647,9 +629,15 @@ pub enum NotifyAction {
     TimerReset,
     TimerAddMinute,
     OpenUpdater,
+    /// The update row: download and restart (Windows) or open the release page.
+    InstallUpdate,
+    /// The update row's close button: hidden until a newer version comes.
+    DismissUpdate,
     TriggerOcr(PathBuf),
     TaskButton(usize),
     TaskExtraButton,
+    /// The picture on a task card (a screenshot): open it.
+    TaskPicture,
 }
 
 /// All retained `holm_ui::NodeId`s owned by `NotifyCenterController`.
@@ -658,9 +646,11 @@ pub struct NotifyNodes {
     pub badge_view: NodeId,
     pub badge_pill: NodeId,
     pub badge_label: NodeId,
+    pub badge_logos: NodeId,
     pub update_badge: NodeId,
 
     pub message_view: NodeId,
+    pub message_logo: NodeId,
     pub message_title: NodeId,
     pub message_body: NodeId,
     pub message_action: NodeId,
@@ -671,11 +661,11 @@ pub struct NotifyNodes {
     pub download_fill: NodeId,
 
     pub call_view: NodeId,
-    pub call_title: NodeId,
-    pub call_mute_btn: NodeId,
+    pub call_pill: crate::windows::notch::call::CallPill,
 
     pub dictation_view: NodeId,
     pub dictation_label: NodeId,
+    pub dictation_dot: NodeId,
 
     pub volume_view: NodeId,
     pub volume_icon: NodeId,
@@ -685,11 +675,14 @@ pub struct NotifyNodes {
     pub peek_view: NodeId,
     pub peek_title: NodeId,
     pub peek_subtitle: NodeId,
+    pub peek_icon: NodeId,
+    pub peek_battery: NodeId,
 
     pub task_view: NodeId,
     pub task_thumb_circle: NodeId,
     pub task_thumb_glyph: NodeId,
     pub task_gif_node: NodeId,
+    pub task_picture_node: NodeId,
     pub task_title: NodeId,
     pub task_detail: NodeId,
     pub task_progress_track: NodeId,
@@ -699,6 +692,7 @@ pub struct NotifyNodes {
     pub task_primary_btn: NodeId,
 
     pub timer_view: NodeId,
+    pub timer_candle: NodeId,
     pub timer_label: NodeId,
     pub timer_sub: NodeId,
 
@@ -710,6 +704,7 @@ pub struct NotifyNodes {
     pub quiet_note: NodeId,
     pub clear_btn_node: NodeId,
     pub timer_row_label: NodeId,
+    pub timer_row_candle: NodeId,
     pub timer_row_toggle_node: NodeId,
     pub timer_row_reset_node: NodeId,
     pub timer_row_plus_node: NodeId,
@@ -728,8 +723,53 @@ pub struct DownloadSummary {
 #[derive(Debug, Clone)]
 pub struct PeekState {
     pub title: String,
+    /// The value on the right ("80%", "after 2 min").
     pub subtitle: String,
     pub until_s: f64,
+    pub look: PeekLook,
+}
+
+/// What a peek shows beside its words (`ShowPeek`'s glyph, brushes and battery).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct PeekLook {
+    pub glyph: Option<char>,
+    pub glyph_color: Option<Color32>,
+    pub value_color: Option<Color32>,
+    /// The value in the dim colour (`Dim`), when it only adds a detail.
+    pub value_dim: bool,
+    /// A battery glyph after the value: its level and whether it charges.
+    pub battery: Option<(i32, bool)>,
+}
+
+impl PeekLook {
+    pub const GREEN: Color32 = Color32(0xFF30_D158);
+    pub const RED: Color32 = Color32(0xFFFF_453A);
+
+    pub fn glyph(glyph: char) -> Self {
+        Self {
+            glyph: Some(glyph),
+            ..Self::default()
+        }
+    }
+}
+
+/// The line's room: a sentence alone may use the whole width (`_peekText.MaxWidth`).
+const PEEK_TEXT_WIDTH: f32 = 170.0;
+const PEEK_SENTENCE_WIDTH: f32 = 260.0;
+
+fn peek_title_style(max_width: f32) -> Style {
+    Style {
+        flex_shrink: 1.0,
+        min_size: Size {
+            width: length(0.0),
+            height: auto(),
+        },
+        max_size: Size {
+            width: length(max_width),
+            height: auto(),
+        },
+        ..Default::default()
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -798,15 +838,30 @@ pub struct NotifyCenterController {
     pub foreground_browser: bool,
     pub foreground_fullscreen: bool,
     pub available_update: Option<UpdateRelease>,
+    /// While the update downloads: its percent and what the row says.
+    pub update_install: Option<(i32, String)>,
+    /// A bounce for the notch if it shows the same pop-out kind as before: (width, height, scale)
+    /// velocities. The next layout takes it.
+    pub pulse_due: Option<(f64, f64, f64)>,
+    update_row_status: Option<NodeId>,
 
     download_watcher: Option<DownloadWatcher>,
     pending_dl_events: Arc<Mutex<Vec<DownloadEvent>>>,
     pending_actions: Arc<Mutex<Vec<NotifyAction>>>,
     last_chat_message: Option<ChatMessage>,
+    /// The messenger in front (`AppInFront`), read with the fullscreen check: its messages
+    /// aren't unread.
+    pub front_app: Option<&'static str>,
+    /// Other apps' icons from the system, decoded and waiting for the texture store.
+    pending_icons: Vec<(String, Option<crate::image_security::DecodedImage>)>,
+    icon_textures: HashMap<String, Option<TextureId>>,
+    /// The app whose message row the pointer is over: its close button shows in the count's place.
+    hovered_row: Arc<Mutex<Option<String>>>,
+    message_rows: Vec<(String, NodeId, NodeId)>,
+    last_logos_key: Option<(Vec<String>, Option<String>, [NodeId; 3])>,
 
     pub nodes: Option<NotifyNodes>,
     update_badge_ctrl: Option<UpdateBadge>,
-    call_mute_ctrl: Option<NotchButton>,
     task_primary_ctrl: Option<NotchButton>,
     task_secondary_ctrl: Option<NotchButton>,
     task_extra_ctrl: Option<NotchButton>,
@@ -818,8 +873,16 @@ pub struct NotifyCenterController {
     task_gif: Option<GifPlayer>,
     retired_task_gifs: Vec<GifPlayer>,
     task_gif_bound: bool,
+    /// A picture in place of the card's icon (a screenshot's thumbnail).
+    pub task_picture: Option<holm_ui::TextureId>,
+    /// Winter's Timer candle in place of nothing beside the time (`RefreshTimerCandle`).
+    pub timer_candle: bool,
     pub notch_hovered: bool,
-    last_call_mic_muted: Option<(bool, u32, u32, bool)>,
+    /// The call that the pill's logo shows.
+    call_logo_key: Option<String>,
+    status_rows: Option<crate::windows::notch::call::StatusRows>,
+    /// Whether the system lets Holm read and set the microphone's mute.
+    pub mic_mute_known: bool,
     last_dynamic_rows_key: Option<DynamicRowsSnapshotKey>,
 }
 
@@ -830,7 +893,7 @@ struct DynamicRowsSnapshotKey {
     sensors: Vec<(bool, String)>,
     active_dl: Option<String>,
     finished_dl: Option<(String, PathBuf)>,
-    update_tag: Option<String>,
+    update_tag: Option<(String, bool)>,
     ink: u32,
     dim_notch: u32,
     accent: u32,
@@ -936,13 +999,21 @@ impl NotifyCenterController {
             foreground_browser: false,
             foreground_fullscreen: false,
             available_update: None,
+            update_install: None,
+            pulse_due: None,
+            update_row_status: None,
             download_watcher: None,
             pending_dl_events: Arc::new(Mutex::new(Vec::new())),
             pending_actions: Arc::new(Mutex::new(Vec::new())),
             last_chat_message: None,
+            front_app: None,
+            pending_icons: Vec::new(),
+            icon_textures: HashMap::new(),
+            hovered_row: Arc::new(Mutex::new(None)),
+            message_rows: Vec::new(),
+            last_logos_key: None,
             nodes: None,
             update_badge_ctrl: None,
-            call_mute_ctrl: None,
             task_primary_ctrl: None,
             task_secondary_ctrl: None,
             task_extra_ctrl: None,
@@ -954,8 +1025,12 @@ impl NotifyCenterController {
             task_gif: None,
             retired_task_gifs: Vec::new(),
             task_gif_bound: false,
+            task_picture: None,
+            timer_candle: false,
             notch_hovered: false,
-            last_call_mic_muted: None,
+            call_logo_key: None,
+            status_rows: None,
+            mic_mute_known: false,
             last_dynamic_rows_key: None,
         }
     }
@@ -976,11 +1051,20 @@ impl NotifyCenterController {
             .push(action);
     }
 
-    pub fn start_download_watcher(&mut self, folder: PathBuf) {
+    pub fn start_download_watcher(
+        &mut self,
+        folder: PathBuf,
+        folder_wait: Option<FolderWait>,
+        dispatcher: Arc<dyn UiDispatcher>,
+    ) {
         let watcher = DownloadWatcher::new(folder);
+        if let Some(wait) = folder_wait {
+            watcher.set_folder_wait(wait);
+        }
         let queue = Arc::clone(&self.pending_dl_events);
         watcher.on_event(move |ev| {
             queue.lock().unwrap_or_else(|p| p.into_inner()).push(ev);
+            dispatcher.post(Box::new(|| {}));
         });
         watcher.start();
         self.download_watcher = Some(watcher);
@@ -997,7 +1081,7 @@ impl NotifyCenterController {
         platform: &PlatformServices,
         now_s: f64,
         motion: &mut MotionScheduler,
-    ) {
+    ) -> bool {
         let events: Vec<DownloadEvent> = {
             let mut guard = self
                 .pending_dl_events
@@ -1005,9 +1089,11 @@ impl NotifyCenterController {
                 .unwrap_or_else(|p| p.into_inner());
             std::mem::take(&mut *guard)
         };
+        let any = !events.is_empty();
         for ev in events {
             self.handle_download_event(ev, platform, now_s, motion);
         }
+        any
     }
 
     pub fn handle_download_event(
@@ -1058,6 +1144,13 @@ impl NotifyCenterController {
                 self.finished_downloads
                     .insert(0, (dl.name.clone(), final_path.clone()));
                 self.finished_downloads.truncate(6);
+                // A card already showing keeps its place; a short note will do then.
+                if self.is_task_active() {
+                    let title = format!("{}{}", crate::l10n::L10n::t("Downloaded "), dl.name);
+                    self.show_peek(&title, "", 3.0, now_s, motion);
+                    self.style_peek(PeekLook::glyph('\u{E896}'));
+                    return;
+                }
                 self.download_popup = Some(DownloadSummary {
                     name: dl.name,
                     bytes: dl.bytes,
@@ -1096,6 +1189,8 @@ impl NotifyCenterController {
         live_section: NodeId,
         look: &Look,
     ) -> NotifyNodes {
+        self.message_rows.clear();
+        self.last_logos_key = None;
         // 1. Badge view
         let badge_view = scene.add_node(
             island_content,
@@ -1139,13 +1234,43 @@ impl NotifyCenterController {
                 text_style(look, 11.0, 700, Color32::WHITE),
             ))),
         );
-        let update_badge_ctrl = UpdateBadge::new(10.0);
+        // The apps that wrote, after the count (`_badgeLogoList`).
+        let badge_logos = scene.add_node(
+            badge_view,
+            Style {
+                flex_direction: FlexDirection::Row,
+                align_items: AlignItems::CENTER,
+                flex_grow: 1.0,
+                flex_shrink: 1.0,
+                min_size: Size {
+                    width: length(0.0),
+                    height: auto(),
+                },
+                margin: taffy::Rect {
+                    left: length(-1.0),
+                    right: length(0.0),
+                    top: length(0.0),
+                    bottom: length(0.0),
+                },
+                ..Default::default()
+            },
+            NodeKind::Container {
+                bg: None,
+                border: None,
+                radii: [0.0; 4],
+                shadow: None,
+            },
+        );
+        if let Some(n) = scene.nodes.get_mut(badge_logos) {
+            n.clip_to_bounds = true;
+        }
+        let update_badge_ctrl = UpdateBadge::new(crate::state::BADGE_LOGO_SIZE as f32);
         let update_badge = scene.add_node(
             badge_view,
             Style {
                 size: Size {
-                    width: length(10.0),
-                    height: length(10.0),
+                    width: length(crate::state::BADGE_LOGO_SIZE as f32),
+                    height: length(crate::state::BADGE_LOGO_SIZE as f32),
                 },
                 display: Display::None,
                 ..Default::default()
@@ -1158,6 +1283,29 @@ impl NotifyCenterController {
         let message_view = scene.add_node(
             island_content,
             hidden_overlay_style(),
+            NodeKind::Container {
+                bg: None,
+                border: None,
+                radii: [0.0; 4],
+                shadow: None,
+            },
+        );
+        let message_logo = scene.add_node(
+            message_view,
+            Style {
+                size: Size {
+                    width: length(28.0),
+                    height: length(28.0),
+                },
+                flex_shrink: 0.0,
+                margin: taffy::Rect {
+                    left: length(0.0),
+                    right: length(3.0),
+                    top: length(0.0),
+                    bottom: length(0.0),
+                },
+                ..Default::default()
+            },
             NodeKind::Container {
                 bg: None,
                 border: None,
@@ -1317,44 +1465,13 @@ impl NotifyCenterController {
                 shadow: None,
             },
         );
-        let call_title = scene.add_node(
-            call_view,
-            Style::default(),
-            NodeKind::Text(Box::new(holm_ui::TextNodeData::new(
-                "Call",
-                text_style(look, 12.0, 600, look.ink),
-            ))),
-        );
-        let call_mute_ctrl =
-            NotchButton::default_round(look, NotchButtonContent::Icon('\u{E720}', 12.0));
-        let acts_c = Arc::clone(&self.pending_actions);
-        call_mute_ctrl.set_on_click(Some(Arc::new(move || {
-            acts_c
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .push(NotifyAction::ToggleMicMute);
-        })));
-        let call_mute_btn = scene.add_node(
-            call_view,
-            Style {
-                size: Size {
-                    width: length(24.0),
-                    height: length(24.0),
-                },
-                flex_shrink: 0.0,
-                ..Default::default()
-            },
-            NodeKind::Custom(Box::new(call_mute_ctrl.clone())),
-        );
-        wire_notch_button(scene, call_mute_btn, &call_mute_ctrl);
-        self.call_mute_ctrl = Some(call_mute_ctrl);
+        let call_pill = crate::windows::notch::call::build_call_pill(scene, call_view, look);
 
-        // 5. Dictation view
-        let mut dict_style = hidden_overlay_style();
-        dict_style.justify_content = JustifyContent::CENTER;
+        // 5. Dictation view: a breathing dot and the microphone left, "Listening" right
+        // (`NotchWindow.Dictation.cs`).
         let dictation_view = scene.add_node(
             island_content,
-            dict_style,
+            hidden_overlay_style(),
             NodeKind::Container {
                 bg: None,
                 border: None,
@@ -1362,12 +1479,56 @@ impl NotifyCenterController {
                 shadow: None,
             },
         );
+        let dictation_left = scene.add_node(
+            dictation_view,
+            Style {
+                flex_direction: FlexDirection::Row,
+                align_items: AlignItems::CENTER,
+                gap: Size {
+                    width: length(8.0),
+                    height: length(0.0),
+                },
+                ..Default::default()
+            },
+            NodeKind::Container {
+                bg: None,
+                border: None,
+                radii: [0.0; 4],
+                shadow: None,
+            },
+        );
+        let dictation_dot = scene.add_node(
+            dictation_left,
+            Style {
+                size: Size {
+                    width: length(8.0),
+                    height: length(8.0),
+                },
+                flex_shrink: 0.0,
+                ..Default::default()
+            },
+            NodeKind::Container {
+                bg: Some(Brush::Solid(DICTATION_PURPLE)),
+                border: None,
+                radii: [4.0; 4],
+                shadow: None,
+            },
+        );
+        scene.add_node(
+            dictation_left,
+            Style::default(),
+            NodeKind::Icon {
+                codepoint: '\u{E720}',
+                size: 13.0,
+                color: DICTATION_PURPLE,
+            },
+        );
         let dictation_label = scene.add_node(
             dictation_view,
             Style::default(),
             NodeKind::Text(Box::new(holm_ui::TextNodeData::new(
-                "\u{E720} Listening…",
-                text_style(look, 12.0, 600, Color32(look.current.accent)),
+                "Listening",
+                text_style(look, 13.0, 600, Color32(0xFFC9_C1FF)),
             ))),
         );
 
@@ -1433,15 +1594,11 @@ impl NotifyCenterController {
             ))),
         );
 
-        // 7. Peek view
+        // 7. Peek view: its icon and line on the left, the value and a battery on the right
+        // (`NotchWindow.Popups.cs`).
         let mut peek_style = hidden_overlay_style();
-        peek_style.flex_direction = FlexDirection::Column;
-        peek_style.align_items = AlignItems::FLEX_START;
-        peek_style.justify_content = JustifyContent::CENTER;
-        peek_style.gap = Size {
-            width: length(0.0),
-            height: length(2.0),
-        };
+        peek_style.padding.left = length(16.0);
+        peek_style.padding.right = length(16.0);
         let peek_view = scene.add_node(
             island_content,
             peek_style,
@@ -1452,21 +1609,82 @@ impl NotifyCenterController {
                 shadow: None,
             },
         );
+        let peek_row = |scene: &mut Scene, shrink: f32| {
+            scene.add_node(
+                peek_view,
+                Style {
+                    flex_direction: FlexDirection::Row,
+                    align_items: AlignItems::CENTER,
+                    flex_shrink: shrink,
+                    min_size: Size {
+                        width: length(0.0),
+                        height: auto(),
+                    },
+                    ..Default::default()
+                },
+                NodeKind::Container {
+                    bg: None,
+                    border: None,
+                    radii: [0.0; 4],
+                    shadow: None,
+                },
+            )
+        };
+        let peek_left = peek_row(scene, 1.0);
+        let peek_right = peek_row(scene, 0.0);
+        let peek_icon = scene.add_node(
+            peek_left,
+            Style {
+                margin: taffy::Rect {
+                    left: length(0.0),
+                    right: length(10.0),
+                    top: length(0.0),
+                    bottom: length(0.0),
+                },
+                flex_shrink: 0.0,
+                display: Display::None,
+                ..Default::default()
+            },
+            NodeKind::Icon {
+                codepoint: ' ',
+                size: 16.0,
+                color: look.ink,
+            },
+        );
         let peek_title = scene.add_node(
-            peek_view,
-            Style::default(),
+            peek_left,
+            peek_title_style(PEEK_TEXT_WIDTH),
             NodeKind::Text(Box::new(holm_ui::TextNodeData::new(
                 "",
-                text_style(look, 12.0, 600, look.ink),
+                single_line_text_style(look, 13.0, 600, look.ink),
             ))),
         );
         let peek_subtitle = scene.add_node(
-            peek_view,
+            peek_right,
             Style::default(),
             NodeKind::Text(Box::new(holm_ui::TextNodeData::new(
                 "",
-                text_style(look, 11.0, 400, look.dim_notch),
+                single_line_text_style(look, 13.0, 600, look.ink),
             ))),
+        );
+        let peek_battery = scene.add_node(
+            peek_right,
+            Style {
+                size: Size {
+                    width: length(BatteryGlyph::WIDTH),
+                    height: length(BatteryGlyph::HEIGHT),
+                },
+                margin: taffy::Rect {
+                    left: length(8.0),
+                    right: length(0.0),
+                    top: length(0.0),
+                    bottom: length(0.0),
+                },
+                flex_shrink: 0.0,
+                display: Display::None,
+                ..Default::default()
+            },
+            NodeKind::Custom(Box::new(BatteryGlyph::from_look(0.0, false, look))),
         );
 
         // 8. Task view
@@ -1526,6 +1744,37 @@ impl NotifyCenterController {
                 shadow: None,
             },
         );
+        // `_taskThumb`: 54 × 36, the picture filling it; a click opens it.
+        let task_picture_node = scene.add_node(
+            task_view,
+            Style {
+                size: Size {
+                    width: length(54.0),
+                    height: length(36.0),
+                },
+                display: Display::None,
+                flex_shrink: 0.0,
+                ..Default::default()
+            },
+            NodeKind::Image(holm_ui::ImageNodeData {
+                texture: holm_ui::TextureId(0),
+                intrinsic_size: [54.0, 36.0],
+                uv: holm_ui::display_list::Rect::new(0.0, 0.0, 1.0, 1.0),
+                tint: Color32::WHITE,
+                filter: holm_ui::TextureFilter::Linear,
+                radii: [6.0; 4],
+            }),
+        );
+        if let Some(n) = scene.nodes.get_mut(task_picture_node) {
+            let acts = Arc::clone(&self.pending_actions);
+            n.cursor = holm_ui::CursorKind::Pointer;
+            n.handlers.on_click = Some(Arc::new(move |_, _| {
+                acts.lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .push(NotifyAction::TaskPicture);
+            }));
+        }
+        scene.set_tooltip(task_picture_node, Some(&crate::l10n::L10n::t("Open")));
         let task_col = scene.add_node(
             task_view,
             Style {
@@ -1690,6 +1939,7 @@ impl NotifyCenterController {
                 shadow: None,
             },
         );
+        let timer_candle = super::home::add_candle(scene, timer_view, look, 0.0);
         let timer_label = scene.add_node(
             timer_view,
             Style::default(),
@@ -1847,9 +2097,13 @@ impl NotifyCenterController {
                 shadow: None,
             },
         );
+        let timer_row_candle = super::home::add_candle(scene, timer_row, look, 0.0);
         let timer_row_label = scene.add_node(
             timer_row,
-            Style::default(),
+            Style {
+                flex_grow: 1.0,
+                ..Default::default()
+            },
             NodeKind::Text(Box::new(holm_ui::TextNodeData::new(
                 "Timer  05:00",
                 text_style(look, 11.5, 600, look.ink),
@@ -1949,6 +2203,10 @@ impl NotifyCenterController {
                 text_style(look, 11.0, 400, look.dim_notch),
             ))),
         );
+        self.status_rows = Some(crate::windows::notch::call::StatusRows::build(
+            scene,
+            live_section,
+        ));
         let dynamic_rows = scene.add_node(
             live_section,
             Style {
@@ -1975,8 +2233,10 @@ impl NotifyCenterController {
             badge_view,
             badge_pill,
             badge_label,
+            badge_logos,
             update_badge,
             message_view,
+            message_logo,
             message_title,
             message_body,
             message_action,
@@ -1985,10 +2245,10 @@ impl NotifyCenterController {
             download_detail,
             download_fill,
             call_view,
-            call_title,
-            call_mute_btn,
+            call_pill,
             dictation_view,
             dictation_label,
+            dictation_dot,
             volume_view,
             volume_icon,
             volume_label,
@@ -1996,10 +2256,13 @@ impl NotifyCenterController {
             peek_view,
             peek_title,
             peek_subtitle,
+            peek_icon,
+            peek_battery,
             task_view,
             task_thumb_circle,
             task_thumb_glyph,
             task_gif_node,
+            task_picture_node,
             task_title,
             task_detail,
             task_progress_track,
@@ -2008,6 +2271,7 @@ impl NotifyCenterController {
             task_secondary_btn,
             task_primary_btn,
             timer_view,
+            timer_candle,
             timer_label,
             timer_sub,
             privacy_host,
@@ -2017,6 +2281,7 @@ impl NotifyCenterController {
             quiet_note,
             clear_btn_node,
             timer_row_label,
+            timer_row_candle,
             timer_row_toggle_node,
             timer_row_reset_node,
             timer_row_plus_node,
@@ -2040,8 +2305,18 @@ impl NotifyCenterController {
             title: title.to_string(),
             subtitle: subtitle.to_string(),
             until_s: now_s + dur,
+            look: PeekLook::default(),
         });
         motion.set_timer(notify_timers::POPUP_AUTO, dur, true, now_s);
+        // One that replaces a peek bounces the notch (`PulseNotch` after `ShowPeek`).
+        self.pulse_due = Some(PULSE_PEEK);
+    }
+
+    /// The peek just shown gets its icon, colours or battery.
+    pub fn style_peek(&mut self, look: PeekLook) {
+        if let Some(peek) = self.peek.as_mut() {
+            peek.look = look;
+        }
     }
 
     pub fn show_task(&mut self, title: &str, detail: &str) {
@@ -2130,6 +2405,12 @@ impl NotifyCenterController {
         }
         self.task_gif = gif_player;
         self.task_gif_bound = false;
+        // Progress re-shows the same card every 150 ms: keep its click guard from restarting.
+        let shown_at_s = self
+            .task
+            .as_ref()
+            .filter(|t| t.active && t.tag == tag)
+            .map_or(now_s, |t| t.shown_at_s);
         self.task = Some(TaskBannerState {
             tag: tag.to_string(),
             title: title.to_string(),
@@ -2144,11 +2425,44 @@ impl NotifyCenterController {
             icon_glyph,
             until_s,
             auto_hide_s: clamped_dur,
-            shown_at_s: now_s,
+            shown_at_s,
             active: true,
         });
         self.on_task_extra = None;
         self.on_task_action = Some(on_action);
+        self.task_picture = None;
+        if let Some(ref extra) = self.task_extra_ctrl {
+            extra.set_enabled(true);
+        }
+    }
+
+    /// Changes the card that shows: its detail, its extra button, how long it stays
+    /// (`CopyScreenshotTextAsync` writing "Reading…", then what it found).
+    pub fn update_task_card(
+        &mut self,
+        detail: Option<&str>,
+        extra_label: &str,
+        extra_enabled: bool,
+        auto_hide_s: Option<f64>,
+        now_s: f64,
+        motion: &mut MotionScheduler,
+    ) {
+        let Some(task) = self.task.as_mut().filter(|t| t.active) else {
+            return;
+        };
+        if let Some(detail) = detail {
+            task.detail = detail.to_string();
+        }
+        task.extra_label = Some(extra_label.to_string());
+        task.auto_hide_s = auto_hide_s;
+        task.until_s = auto_hide_s.map(|d| now_s + d);
+        match auto_hide_s {
+            Some(d) => motion.set_timer(notify_timers::TASK_AUTO_HIDE, d, true, now_s),
+            None => motion.set_timer_enabled(notify_timers::TASK_AUTO_HIDE, false, now_s),
+        }
+        if let Some(ref extra) = self.task_extra_ctrl {
+            extra.set_enabled(extra_enabled);
+        }
     }
 
     fn retire_active_task_gif(&mut self, now_ms: u64) {
@@ -2194,6 +2508,7 @@ impl NotifyCenterController {
     pub fn hide_task(&mut self) {
         self.retire_active_task_gif(0);
         self.task = None;
+        self.task_picture = None;
         self.on_task_extra = None;
         self.on_task_action = None;
     }
@@ -2202,13 +2517,22 @@ impl NotifyCenterController {
         let now_ms = (now_s.max(0.0) * 1000.0).round() as u64;
         self.retire_active_task_gif(now_ms);
         self.task = None;
+        self.task_picture = None;
         self.on_task_extra = None;
         self.on_task_action = None;
         motion.set_timer_enabled(notify_timers::TASK_AUTO_HIDE, false, now_s);
     }
 
+    /// One of the pop-outs `clear_popouts` clears is showing: it would leave by itself.
+    pub fn has_passing_popout(&self, now_s: f64) -> bool {
+        self.is_peek_active(now_s)
+            || self.is_message_active(now_s)
+            || self.is_volume_active(now_s)
+            || self.task.as_ref().is_some_and(|t| t.active && t.until_s.is_some())
+    }
+
     /// Clears transient pop-outs (peek, popup message, volume OSD, and idle auto-hide tasks)
-    /// when `HideNotch` collapses or opens via hotkey.
+    /// when `HideNotch` collapses or opens via hotkey, and on a click elsewhere.
     pub fn clear_popouts(&mut self, now_s: f64, motion: &mut MotionScheduler) {
         self.peek = None;
         self.popup_message = None;
@@ -2274,6 +2598,8 @@ impl NotifyCenterController {
         self.volume_level = level.clamp(0.0, 1.0);
         self.volume_muted = muted;
         self.volume_until_s = now_s + VOLUME_TIMEOUT_SECONDS;
+        // Each step bounces a notch that shows the volume already (`OnVolumeChanged`).
+        self.pulse_due = Some(PULSE_VOLUME);
         motion.set_timer(
             crate::state::timers::TIMER_VOLUME_1600MS,
             VOLUME_TIMEOUT_SECONDS,
@@ -2362,56 +2688,91 @@ impl NotifyCenterController {
         motion: &mut MotionScheduler,
     ) {
         self.set_quiet_config(settings);
-        let retains = platform.notifications.retains_toasts_across_restarts();
-        let (arrived, popped_item) = self.inbox.apply_with_saved_read(
+        let update = self.inbox.apply_snapshot(
             snap,
             settings.all_notifications,
             &settings.muted_apps,
-            retains,
             &settings.read_toasts,
         );
-
-        if let Some(badges) = snap.badges.as_ref() {
-            let mut total_msg_count = 0i32;
-            for m in Messengers::all() {
-                if let Some(c) = NotificationBadges::count_for(
-                    badges.iter().map(|(k, v)| (k.as_str(), v.as_str())),
-                    m,
-                ) {
-                    total_msg_count += c;
-                }
-            }
-            let _ = self.messenger_badges.update(total_msg_count, false);
+        if self.inbox.take_badge_pop_due() {
+            motion.set_timer(notify_timers::BADGE_COUNT_POP, BADGE_POP_SECONDS, true, now_s);
         }
-
-        if arrived {
-            if let Some(top) = popped_item.or_else(|| self.inbox.items().first().cloned()) {
-                if !self.is_message_silenced(
-                    &top.app_id,
-                    &top.app_name,
-                    &top.title,
-                    Some(settings),
-                ) {
-                    self.badge_pop_until_s = now_s + BADGE_POP_SECONDS;
-                    motion.set_timer(notify_timers::BADGE_POP, BADGE_POP_SECONDS, true, now_s);
-                    if !top.is_badge
-                        && !is_messenger_popup_muted(&top.app_id, &top.app_name, settings)
-                    {
-                        self.popup_message = Some(top);
-                        self.message_until_s = now_s + POPUP_TIMEOUT_SECONDS;
-                        motion.set_timer(
-                            notify_timers::POPUP_AUTO,
-                            POPUP_TIMEOUT_SECONDS,
-                            true,
-                            now_s,
-                        );
-                    }
-                }
-            } else if !self.quiet_active {
-                self.badge_pop_until_s = now_s + BADGE_POP_SECONDS;
-                motion.set_timer(notify_timers::BADGE_POP, BADGE_POP_SECONDS, true, now_s);
-            }
+        if let Some(other) = update.other {
+            self.on_other_notification(other, settings, platform, now_s, motion);
         }
+        if update.changed {
+            self.on_messages_changed(update.arrived, settings, now_s, motion);
+        }
+    }
+
+    /// The wait after a messenger's badge went up is over (`_badgePop`): its count pops out
+    /// unless a notification came in meanwhile.
+    pub fn pop_badge_count(&mut self, settings: &AppSettings, now_s: f64, motion: &mut MotionScheduler) {
+        motion.set_timer_enabled(notify_timers::BADGE_COUNT_POP, false, now_s);
+        let update = self.inbox.pop_badge_count(&settings.muted_apps);
+        if update.changed {
+            self.on_messages_changed(update.arrived, settings, now_s, motion);
+        }
+    }
+
+    /// Another app's notification, shown at the top in the notch like a message
+    /// (`OnOtherNotification`). It never counts on the badge.
+    fn on_other_notification(
+        &mut self,
+        other: ChatMessage,
+        settings: &AppSettings,
+        platform: &PlatformServices,
+        now_s: f64,
+        motion: &mut MotionScheduler,
+    ) {
+        if !settings.all_notifications
+            || is_messenger_popup_muted(&other.app, &other.app, settings)
+            || self.is_message_silenced(&other.app, &other.app, &other.title, Some(settings))
+        {
+            return;
+        }
+        // Its icon from the system; messengers draw their own mark.
+        if !self.icon_textures.contains_key(&other.app)
+            && let Some(bytes) = platform.notifications.logo_of(&other.app)
+        {
+            let decoded = crate::image_security::ImageSecurity::decode_scaled(&bytes, 512, 512 * 512, Some(64));
+            self.pending_icons.push((other.app.clone(), decoded));
+        }
+        let item = self.inbox.item_of(&other);
+        self.show_message(item, now_s, motion);
+    }
+
+    /// The list of unread messages changed (`OnMessagesChanged`): a message that just came in
+    /// pops out, unless quiet hours keep it in the badge or its app is in front.
+    fn on_messages_changed(
+        &mut self,
+        arrived: Option<ChatMessage>,
+        settings: &AppSettings,
+        now_s: f64,
+        motion: &mut MotionScheduler,
+    ) {
+        if !settings.messages {
+            return; // running only for every app's pop-outs
+        }
+        // Already looking at that app: its messages aren't unread (`mark_front_read` clears them).
+        if self.front_app.is_some_and(|front| self.inbox.has_messages_of(front)) {
+            return;
+        }
+        let Some(arrived) = arrived else { return };
+        if self.is_message_silenced(&arrived.app, &arrived.app, &arrived.title, Some(settings)) {
+            return;
+        }
+        let item = self.inbox.item_of(&arrived);
+        self.badge_pop_until_s = now_s + BADGE_POP_SECONDS;
+        motion.set_timer(notify_timers::BADGE_POP, BADGE_POP_SECONDS, true, now_s);
+        self.show_message(item, now_s, motion);
+    }
+
+    /// Pops out a message, long enough to read a line (`ShowMessage`).
+    fn show_message(&mut self, item: InboxItem, now_s: f64, motion: &mut MotionScheduler) {
+        self.popup_message = Some(item);
+        self.message_until_s = now_s + MESSAGE_SECONDS;
+        motion.set_timer(notify_timers::POPUP_AUTO, MESSAGE_SECONDS, true, now_s);
     }
 
     pub fn on_chat_message_with_settings(
@@ -2442,6 +2803,7 @@ impl NotifyCenterController {
             self.popup_message = Some(InboxItem {
                 id: format!("chat:{}", msg.id),
                 toast_id: None,
+                app: msg.app.clone(),
                 app_id: msg.app.clone(),
                 app_name: msg.app,
                 title,
@@ -2449,6 +2811,7 @@ impl NotifyCenterController {
                 count: msg.count.max(1) as u32,
                 time: msg.time,
                 is_badge: msg.count_only,
+                site: None,
             });
             self.message_until_s = now_s + POPUP_TIMEOUT_SECONDS;
             motion.set_timer(notify_timers::POPUP_AUTO, POPUP_TIMEOUT_SECONDS, true, now_s);
@@ -2469,79 +2832,11 @@ impl NotifyCenterController {
         self.active_vpns = VpnNames::find(adapters).into_iter().collect();
     }
 
-    pub fn refresh_system_status(
-        &mut self,
-        settings: &AppSettings,
-        platform: &PlatformServices,
-        fg_bounds: (i32, i32, i32, i32),
-    ) {
-        let now_utc = Timestamp::now();
+    /// The settings the status rows read. The services themselves feed the rest as it changes
+    /// (`NotchWindow::step_services`): nothing here asks the system.
+    pub fn refresh_system_status(&mut self, settings: &AppSettings) {
         self.set_quiet_config(settings);
         self.connectivity_enabled = settings.connectivity;
-
-        if settings.connectivity
-            && let Some(online) = platform.connectivity.online()
-        {
-            if online && !self.online {
-                self.outage_grace_arm_needed = false;
-                if let Some(len) = self.outage.back(now_utc) {
-                    self.pending_outage_peek = Some((
-                        "Back online".to_string(),
-                        format!("after {}", Outage::describe(len)),
-                        4.0,
-                    ));
-                }
-            } else if !online {
-                let newly_lost = self.online;
-                self.outage.lost(now_utc);
-                if newly_lost {
-                    self.outage_grace_arm_needed = true;
-                }
-                if self.outage.still_lost(now_utc) {
-                    self.outage_grace_arm_needed = false;
-                    self.pending_outage_peek =
-                        Some(("No internet".to_string(), String::new(), 5.0));
-                }
-            }
-            self.online = online;
-        }
-        self.usb_drives = platform.drives.present();
-
-        self.sensor_activities = platform.sensors.in_use();
-        self.cam_active = self.sensor_activities.iter().any(|a| a.camera);
-        self.mic_active = self.sensor_activities.iter().any(|a| !a.camera);
-        if let Some(m) = platform.sensors.try_get_microphone_mute() {
-            self.mic_muted = m;
-        }
-
-        let sensor_uses: Vec<SensorUse> = self
-            .sensor_activities
-            .iter()
-            .map(|a| {
-                SensorUse::new(
-                    if a.camera {
-                        Sensor::Camera
-                    } else {
-                        Sensor::Microphone
-                    },
-                    a.name.clone(),
-                    a.key.clone(),
-                    a.since,
-                )
-            })
-            .collect();
-        self.active_call = Calls::current(&sensor_uses).cloned();
-        // `reports_listening` says whether the platform can report dictation, not that it is on.
-        // shortcut: Handy dictation is not started in the Rust build yet, so it never listens;
-        // wire `dictation.start` + `subscribe_listening_changed` when porting NotchWindow.Dictation.cs.
-        self.dictation_listening = false;
-
-        let fg = platform
-            .foreground
-            .read(fg_bounds.0, fg_bounds.1, fg_bounds.2, fg_bounds.3);
-        self.foreground_fullscreen = fg.fullscreen;
-        // As C#: only a maximized browser makes the notch small.
-        self.foreground_browser = fg.maximized && Browsers::is(&fg.process_name);
     }
 
     pub fn drain_outage_events(&mut self, now_s: f64, motion: &mut MotionScheduler) -> bool {
@@ -2597,6 +2892,10 @@ impl NotifyCenterController {
                 now_s,
                 motion,
             );
+            self.style_peek(PeekLook {
+                glyph_color: Some(PeekLook::GREEN),
+                ..PeekLook::glyph('\u{E774}')
+            });
         }
     }
 
@@ -2613,6 +2912,10 @@ impl NotifyCenterController {
         };
         if still_offline && self.outage.still_lost(now_utc) {
             self.show_peek("No internet", "", 5.0, now_s, motion);
+            self.style_peek(PeekLook {
+                glyph_color: Some(PeekLook::RED),
+                ..PeekLook::glyph('\u{EB63}')
+            });
             return true;
         }
         false
@@ -2646,60 +2949,6 @@ impl NotifyCenterController {
         self.hush_connectivity(hush_for, now_utc, now_s, motion);
     }
 
-    pub fn start_or_toggle_timer(
-        &mut self,
-        _settings: &AppSettings,
-        achievements: &mut AchievementBook,
-        now_s: f64,
-        motion: &mut MotionScheduler,
-    ) {
-        let now_utc = Timestamp::now();
-        match self.countdown.as_mut() {
-            None => {
-                if let Ok(cd) = Countdown::new(SignedDuration::from_mins(5), now_utc) {
-                    self.countdown = Some(cd);
-                    let _ = achievements.add(AchievementBook::TIMERS, 1);
-                    motion.set_timer(notify_timers::COUNTDOWN_TICK, 1.0, true, now_s);
-                }
-            }
-            Some(cd) if cd.is_done(now_utc) => {
-                self.countdown = None;
-                motion.set_timer_enabled(notify_timers::COUNTDOWN_TICK, false, now_s);
-            }
-            Some(cd) if cd.paused() => {
-                cd.resume(now_utc);
-                motion.set_timer(notify_timers::COUNTDOWN_TICK, 1.0, true, now_s);
-            }
-            Some(cd) => {
-                cd.pause(now_utc);
-                motion.set_timer_enabled(notify_timers::COUNTDOWN_TICK, false, now_s);
-            }
-        }
-    }
-
-    pub fn tick_timer(
-        &mut self,
-        platform: &PlatformServices,
-        now_s: f64,
-        motion: &mut MotionScheduler,
-    ) -> bool {
-        let now_utc = Timestamp::now();
-        let Some(ref cd) = self.countdown else {
-            motion.set_timer_enabled(notify_timers::COUNTDOWN_TICK, false, now_s);
-            return false;
-        };
-        if cd.paused() {
-            return false;
-        }
-        if cd.is_done(now_utc) {
-            motion.set_timer_enabled(notify_timers::COUNTDOWN_TICK, false, now_s);
-            platform.sound.play_alarm();
-            self.show_peek("Timer finished", "Time's up", 4.0, now_s, motion);
-            return true;
-        }
-        false
-    }
-
     pub fn on_timer_expired(
         &mut self,
         timer_id: u64,
@@ -2711,7 +2960,6 @@ impl NotifyCenterController {
             notify_timers::BADGE_POP => {
                 if now_s >= self.badge_pop_until_s {
                     self.badge_pop_until_s = 0.0;
-                    self.inbox.other_arrived = false;
                     motion.set_timer_enabled(notify_timers::BADGE_POP, false, now_s);
                 }
                 true
@@ -2740,29 +2988,6 @@ impl NotifyCenterController {
                 if self.peek.is_none() && self.popup_message.is_none() && self.download_popup.is_none() {
                     motion.set_timer_enabled(notify_timers::POPUP_AUTO, false, now_s);
                 }
-                true
-            }
-            notify_timers::COUNTDOWN_TICK => {
-                let _ = self.tick_timer(platform, now_s, motion);
-                true
-            }
-            notify_timers::CLIP_WIPE => {
-                let seq = platform
-                    .clipboard
-                    .owner_process()
-                    .map_or(1, |s| s.len() as u64);
-                if self.clipboard_wipe.take_due(seq as u32) {
-                    platform.clipboard.stop();
-                    platform.clipboard.start();
-                    self.show_peek(
-                        "Clipboard cleared",
-                        "Sensitive item wiped",
-                        2.4,
-                        now_s,
-                        motion,
-                    );
-                }
-                motion.set_timer_enabled(notify_timers::CLIP_WIPE, false, now_s);
                 true
             }
             notify_timers::OUTAGE_GRACE => {
@@ -2798,6 +3023,18 @@ impl NotifyCenterController {
 
     pub fn active_call(&self) -> Option<SensorUse> {
         self.active_call.clone()
+    }
+
+    /// The call's time in the pill and its row, each second (`UpdateCallTime`).
+    pub fn tick_call(&self, scene: &mut Scene) {
+        let (Some(nodes), Some(call)) = (self.nodes, self.active_call.as_ref()) else {
+            return;
+        };
+        let now = Timestamp::now();
+        scene.set_text(nodes.call_pill.time, crate::windows::notch::call::call_time(call, now));
+        if let Some(rows) = self.status_rows.as_ref() {
+            rows.tick(scene, Some(call), now);
+        }
     }
 
     pub fn compact_timer_text(&self) -> String {
@@ -2924,26 +3161,31 @@ impl NotifyCenterController {
     pub fn sync_scene_with_pointer(
         &mut self,
         scene: &mut Scene,
-        _settings: &AppSettings,
+        settings: &AppSettings,
         look: &Look,
         now_s: f64,
         pointer_pressed: bool,
     ) {
         let Some(nodes) = self.nodes else { return };
 
-        // Badge view
-        let count = self.inbox.unread_count();
-        scene.set_text(
-            nodes.badge_label,
-            if count > 99 {
-                "99+".to_string()
-            } else {
-                count.max(1).to_string()
-            },
-        );
+        // Badge view: the messages count only when the closed notch shows them; the update always.
+        let count = self.unread_count(settings);
+        scene.set_text(nodes.badge_label, self.closed_count_text(settings));
+        // The update's logo; the instrument look shows it only while it downloads, with its ring.
         let has_update = self.available_update.is_some();
-        scene.set_visible(nodes.update_badge, has_update);
-        if self.update_badge_ctrl.is_some() {
+        let installing = self.update_install.as_ref().map(|(pct, _)| *pct);
+        scene.set_visible(
+            nodes.update_badge,
+            has_update && (!look.instrument || installing.is_some()),
+        );
+        if let Some(ctrl) = self.update_badge_ctrl.as_mut() {
+            match installing {
+                Some(pct) => ctrl.set_progress(f64::from(pct)),
+                None => ctrl.show_ring = false,
+            }
+            if let Some(n) = scene.nodes.get_mut(nodes.update_badge) {
+                n.kind = NodeKind::Custom(Box::new(*ctrl));
+            }
             scene.mark_dirty(nodes.update_badge, DirtyFlags::PAINT);
         }
 
@@ -2991,34 +3233,27 @@ impl NotifyCenterController {
             );
         }
 
-        // Call popup
-        if let Some(call) = self.active_call.as_ref() {
-            scene.set_text(nodes.call_title, format!("{} · In call", call.name));
-            let call_key = (
-                self.mic_muted,
-                look.ink.0,
-                look.faint_notch.0,
-                look.instrument,
+        // Call pill and the call and privacy rows (`ShowCall`, `RefreshPrivacyRows`)
+        if let Some(call) = self.active_call.as_ref()
+            && self.call_logo_key.as_deref() != Some(call.key.as_str())
+        {
+            crate::windows::notch::call::set_call_logo(scene, nodes.call_pill.logo, call, 20.0);
+            self.call_logo_key = Some(call.key.clone());
+        } else if self.active_call.is_none() {
+            self.call_logo_key = None;
+        }
+        self.tick_call(scene);
+        scene.set_visible(nodes.call_pill.muted, self.mic_muted);
+        if !pointer_pressed && let Some(rows) = self.status_rows.as_mut() {
+            rows.sync(
+                scene,
+                look,
+                self.active_call.as_ref(),
+                &self.sensor_activities,
+                self.mic_mute_known.then_some(self.mic_muted),
+                &self.pending_actions,
+                Timestamp::now(),
             );
-            if !pointer_pressed && self.last_call_mic_muted != Some(call_key) {
-                self.last_call_mic_muted = Some(call_key);
-                let icon = if self.mic_muted { '\u{EC54}' } else { '\u{E720}' };
-                let next_btn =
-                    NotchButton::default_round(look, NotchButtonContent::Icon(icon, 12.0));
-                let acts_c = Arc::clone(&self.pending_actions);
-                next_btn.set_on_click(Some(Arc::new(move || {
-                    acts_c
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .push(NotifyAction::ToggleMicMute);
-                })));
-                if let Some(n) = scene.nodes.get_mut(nodes.call_mute_btn) {
-                    n.kind = NodeKind::Custom(Box::new(next_btn.clone()));
-                }
-                wire_notch_button(scene, nodes.call_mute_btn, &next_btn);
-                self.call_mute_ctrl = Some(next_btn);
-                scene.mark_dirty(nodes.call_mute_btn, DirtyFlags::PAINT);
-            }
         }
 
         // Volume OSD
@@ -3056,8 +3291,39 @@ impl NotifyCenterController {
 
         // Peek
         if let Some(peek) = &self.peek {
+            let pl = peek.look;
             scene.set_text(nodes.peek_title, &peek.title);
             scene.set_text(nodes.peek_subtitle, &peek.subtitle);
+            scene.set_visible(nodes.peek_icon, pl.glyph.is_some());
+            if let Some(n) = scene.nodes.get_mut(nodes.peek_icon)
+                && let NodeKind::Icon {
+                    ref mut codepoint,
+                    ref mut color,
+                    ..
+                } = n.kind
+            {
+                *codepoint = pl.glyph.unwrap_or(' ');
+                *color = pl.glyph_color.unwrap_or(look.ink);
+                scene.mark_dirty(nodes.peek_icon, DirtyFlags::PAINT);
+            }
+            let alone = peek.subtitle.is_empty() && pl.battery.is_none();
+            scene.set_style(
+                nodes.peek_title,
+                peek_title_style(if alone { PEEK_SENTENCE_WIDTH } else { PEEK_TEXT_WIDTH }),
+            );
+            let value_ink = if pl.value_dim { look.dim_notch } else { look.ink };
+            set_text_color(scene, nodes.peek_subtitle, pl.value_color.unwrap_or(value_ink));
+            scene.set_visible(nodes.peek_battery, pl.battery.is_some());
+            if let Some((level, charging)) = pl.battery
+                && let Some(n) = scene.nodes.get_mut(nodes.peek_battery)
+            {
+                n.kind = NodeKind::Custom(Box::new(BatteryGlyph::from_look(
+                    f64::from(level),
+                    charging,
+                    look,
+                )));
+                scene.mark_dirty(nodes.peek_battery, DirtyFlags::PAINT);
+            }
         }
 
         // Task
@@ -3068,7 +3334,20 @@ impl NotifyCenterController {
             if show_detail {
                 scene.set_text(nodes.task_detail, &task.detail);
             }
-            if let Some(ref player) = self.task_gif {
+            scene.set_visible(
+                nodes.task_picture_node,
+                self.task_gif.is_none() && self.task_picture.is_some(),
+            );
+            if let Some(picture) = self.task_picture.filter(|_| self.task_gif.is_none()) {
+                scene.set_visible(nodes.task_gif_node, false);
+                scene.set_visible(nodes.task_thumb_circle, false);
+                if let Some(n) = scene.nodes.get_mut(nodes.task_picture_node)
+                    && let NodeKind::Image(ref mut img) = n.kind
+                {
+                    img.texture = picture;
+                    scene.mark_dirty(nodes.task_picture_node, DirtyFlags::PAINT);
+                }
+            } else if let Some(ref player) = self.task_gif {
                 scene.set_visible(nodes.task_thumb_circle, false);
                 scene.set_visible(nodes.task_gif_node, true);
                 if !self.task_gif_bound {
@@ -3154,6 +3433,7 @@ impl NotifyCenterController {
             }
         } else {
             scene.set_visible(nodes.task_gif_node, false);
+            scene.set_visible(nodes.task_picture_node, false);
             scene.set_visible(nodes.task_progress_track, false);
             scene.set_visible(nodes.task_extra_btn, false);
             scene.set_visible(nodes.task_secondary_btn, false);
@@ -3164,6 +3444,9 @@ impl NotifyCenterController {
         let now_utc = Timestamp::now();
         let t_str = self.compact_timer_text();
         scene.set_text(nodes.timer_label, &t_str);
+        let candle = self.timer_candle && self.countdown.is_some();
+        scene.set_visible(nodes.timer_candle, candle);
+        scene.set_visible(nodes.timer_row_candle, candle);
         let timer_state_lbl = match self.countdown.as_ref() {
             None => "Timer",
             Some(cd) if cd.is_done(now_utc) => "Done",
@@ -3194,8 +3477,19 @@ impl NotifyCenterController {
             }
         }
 
-        // Live header flags
-        scene.set_visible(nodes.quiet_note, self.quiet_active);
+        // Live header: a line while it is quiet, so a missing pop-out never looks like a fault.
+        scene.set_visible(nodes.quiet_note, self.quiet_active || settings.mute_pop_outs);
+        if settings.mute_pop_outs {
+            scene.set_text(nodes.quiet_note, L10n::t("Pop-outs muted · right-click to switch back on"));
+        } else if self.quiet_active {
+            let note = if settings.quiet_vips.is_empty() {
+                "Quiet until {0}"
+            } else {
+                "Quiet until {0} · VIPs still pop out"
+            };
+            scene.set_text(nodes.quiet_note, L10n::format_str(note, &[settings.quiet_until.as_str()]));
+        }
+        self.sync_row_hover(scene);
         let has_unread = count > 0;
         scene.set_visible(nodes.clear_btn_node, has_unread);
 
@@ -3236,25 +3530,22 @@ impl NotifyCenterController {
             },
         );
 
+        if let (Some(node), Some((_, status))) = (self.update_row_status, &self.update_install) {
+            scene.set_text(node, status);
+        }
+
         if pointer_pressed {
             return;
         }
         let dyn_key = DynamicRowsSnapshotKey {
-            items: self
-                .inbox
-                .items()
-                .iter()
-                .take(4)
-                .map(|i| {
-                    (
-                        i.id.clone(),
-                        i.app_id.clone(),
-                        i.app_name.clone(),
-                        i.title.clone(),
-                        i.body.clone(),
-                    )
-                })
-                .collect(),
+            items: if settings.messages {
+                self.message_groups()
+                    .iter()
+                    .map(|g| (g.app.clone(), g.title.clone(), g.text.clone(), g.count.to_string(), String::new()))
+                    .collect()
+            } else {
+                Vec::new()
+            },
             usb_drives: self
                 .usb_drives
                 .iter()
@@ -3267,7 +3558,10 @@ impl NotifyCenterController {
                 .collect(),
             active_dl: self.active_downloads.first().map(|d| d.name.clone()),
             finished_dl: self.finished_downloads.first().cloned(),
-            update_tag: self.available_update.as_ref().map(|r| r.tag.clone()),
+            update_tag: self
+                .available_update
+                .as_ref()
+                .map(|r| (r.tag.clone(), self.update_install.is_some())),
             ink: look.ink.0,
             dim_notch: look.dim_notch.0,
             accent: look.current.accent,
@@ -3282,78 +3576,12 @@ impl NotifyCenterController {
         // Rebuild dynamic rows in Live section
         clear_children(scene, nodes.dynamic_rows);
 
-        // Message rows (top 4)
-        for item in self.inbox.items().iter().take(4).cloned() {
-            let row = scene.add_node(
-                nodes.dynamic_rows,
-                Style {
-                    flex_direction: FlexDirection::Row,
-                    align_items: AlignItems::CENTER,
-                    justify_content: JustifyContent::SPACE_BETWEEN,
-                    size: Size {
-                        width: percent(1.0),
-                        height: auto(),
-                    },
-                    gap: Size {
-                        width: length(6.0),
-                        height: length(0.0),
-                    },
-                    ..Default::default()
-                },
-                NodeKind::Container {
-                    bg: None,
-                    border: None,
-                    radii: [0.0; 4],
-                    shadow: None,
-                },
-            );
-            let label = if item.body.is_empty() {
-                format!("{} — {}", item.app_name, item.title)
-            } else {
-                format!("{}: {}", item.title, item.body)
-            };
-            let _ = scene.add_node(
-                row,
-                Style {
-                    flex_grow: 1.0,
-                    flex_shrink: 1.0,
-                    min_size: Size {
-                        width: length(0.0),
-                        height: auto(),
-                    },
-                    ..Default::default()
-                },
-                NodeKind::Text(Box::new(holm_ui::TextNodeData::new(
-                    label,
-                    single_line_text_style(look, 11.0, 500, look.ink),
-                ))),
-            );
-            let open_btn = NotchButton::pill(look, "Open", None);
-            let acts = Arc::clone(&self.pending_actions);
-            let item_id = item.id.clone();
-            let app_target = if item.app_id.is_empty() {
-                item.app_name.clone()
-            } else {
-                item.app_id.clone()
-            };
-            open_btn.set_on_click(Some(Arc::new(move || {
-                let mut guard = acts.lock().unwrap_or_else(|p| p.into_inner());
-                guard.push(NotifyAction::MarkItemRead(item_id.clone()));
-                guard.push(NotifyAction::OpenApp(app_target.clone()));
-            })));
-            let btn_id = scene.add_node(
-                row,
-                Style {
-                    size: Size {
-                        width: auto(),
-                        height: length(20.0),
-                    },
-                    flex_shrink: 0.0,
-                    ..Default::default()
-                },
-                NodeKind::Custom(Box::new(FittedPill(open_btn.clone()))),
-            );
-            wire_notch_button(scene, btn_id, &open_btn);
+        // Message rows: one per app, newest first, with its count in the brand colour
+        // (`RefreshMessages`).
+        self.message_rows.clear();
+        let groups = if settings.messages { self.message_groups() } else { Vec::new() };
+        for group in groups {
+            self.add_message_row(scene, nodes.dynamic_rows, look, group);
         }
 
         // USB drives rows
@@ -3418,25 +3646,6 @@ impl NotifyCenterController {
                 NodeKind::Custom(Box::new(FittedPill(eject_btn.clone()))),
             );
             wire_notch_button(scene, btn_id, &eject_btn);
-        }
-
-        // Privacy rows
-        for act in &self.sensor_activities {
-            let icon = if act.camera { "\u{E714}" } else { "\u{E720}" };
-            let _ = scene.add_node(
-                nodes.dynamic_rows,
-                Style {
-                    min_size: Size {
-                        width: length(0.0),
-                        height: auto(),
-                    },
-                    ..Default::default()
-                },
-                NodeKind::Text(Box::new(holm_ui::TextNodeData::new(
-                    format!("{icon} {}", act.name),
-                    single_line_text_style(look, 11.0, 400, look.dim_notch),
-                ))),
-            );
         }
 
         // Active / recent download row
@@ -3517,36 +3726,190 @@ impl NotifyCenterController {
             wire_notch_button(scene, btn_id, &show_btn);
         }
 
-        // Update available row
-        if let Some(rel) = &self.available_update {
-            let row = scene.add_node(
+        // Update available row (`AddUpdateNotification`)
+        self.update_row_status = self.available_update.as_ref().map(|rel| {
+            crate::windows::notch::updates::add_update_row(
+                scene,
                 nodes.dynamic_rows,
-                Style {
-                    flex_direction: FlexDirection::Row,
-                    align_items: AlignItems::CENTER,
-                    justify_content: JustifyContent::SPACE_BETWEEN,
-                    size: Size {
-                        width: percent(1.0),
-                        height: auto(),
-                    },
-                    gap: Size {
-                        width: length(6.0),
-                        height: length(0.0),
-                    },
-                    ..Default::default()
+                look,
+                rel,
+                self.update_install.as_ref().map(|(_, status)| status.as_str()),
+                &self.pending_actions,
+            )
+        });
+    }
+
+    /// The close button takes the count's place while the pointer is over a message row.
+    pub fn sync_row_hover(&self, scene: &mut Scene) {
+        let hovered_row = self.hovered_row.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        for (app, pill, close) in &self.message_rows {
+            let hot = hovered_row.as_deref() == Some(app.as_str());
+            scene.set_visible(*pill, !hot);
+            scene.set_visible(*close, hot);
+        }
+    }
+
+    /// Unread messages, or none while the messages switch is off (`_messages`).
+    pub fn unread_count(&self, settings: &AppSettings) -> usize {
+        if settings.messages {
+            self.inbox.unread_count()
+        } else {
+            0
+        }
+    }
+
+    /// The count on the closed badges: the messages when the closed notch shows them, and the
+    /// update (`RefreshMessages`).
+    pub fn closed_count(&self, settings: &AppSettings) -> usize {
+        let messages = if settings.closed_notch_messages {
+            self.unread_count(settings)
+        } else {
+            0
+        };
+        messages + usize::from(self.available_update.is_some())
+    }
+
+    fn closed_count_text(&self, settings: &AppSettings) -> String {
+        count_text(self.closed_count(settings))
+    }
+
+    /// The open notch's rows: one per app, the newest first (`RefreshMessages`).
+    pub fn message_groups(&self) -> Vec<MessageGroup> {
+        let mut groups: Vec<MessageGroup> = Vec::new();
+        // Oldest first: the last message of an app is its latest.
+        for m in self.inbox.messages() {
+            let item = self.inbox.item_of(m);
+            match groups.iter_mut().find(|g| g.app.eq_ignore_ascii_case(&m.app)) {
+                Some(g) => {
+                    g.count += m.count.max(0);
+                    g.latest_time = m.time;
+                    if !m.count_only || g.display.is_badge {
+                        g.display = item;
+                    }
+                }
+                None => groups.push(MessageGroup {
+                    app: m.app.clone(),
+                    title: String::new(),
+                    text: String::new(),
+                    count: m.count.max(0),
+                    latest_time: m.time,
+                    display: item,
+                }),
+            }
+        }
+        for g in &mut groups {
+            let name = Messengers::get(&g.app).map_or(g.app.as_str(), |a| a.name);
+            g.title = if g.display.title.trim().is_empty() {
+                name.to_string()
+            } else {
+                g.display.title.clone()
+            };
+            g.text = if g.display.is_badge && g.display.body.trim().is_empty() {
+                L10n::format_str("{0} unread", &[g.count.to_string().as_str()])
+            } else {
+                g.display.body.clone()
+            };
+        }
+        groups.sort_by_key(|g| std::cmp::Reverse(g.latest_time));
+        groups
+    }
+
+    /// One app's row: its logo, who wrote what, and the count in its colour. A click opens the
+    /// app; the close button over the count marks it read (`DismissibleNotification`).
+    fn add_message_row(&mut self, scene: &mut Scene, parent: NodeId, look: &Look, group: MessageGroup) {
+        let name = Messengers::get(&group.app).map_or(group.app.as_str(), |a| a.name).to_string();
+        let row_btn = NotchButton::row(look, NotchButtonContent::None);
+        let acts = Arc::clone(&self.pending_actions);
+        let open = group.display.clone();
+        row_btn.set_on_click(Some(Arc::new(move || {
+            acts.lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .push(NotifyAction::OpenMessage(open.clone()));
+        })));
+        let (pad_l, pad_t, pad_r, pad_b) = look.pick((2.0, 9.0, 4.0, 9.0), (10.0, 8.0, 12.0, 8.0));
+        let row = scene.add_node(
+            parent,
+            Style {
+                flex_direction: FlexDirection::Row,
+                align_items: AlignItems::CENTER,
+                size: Size {
+                    width: percent(1.0),
+                    height: auto(),
                 },
-                NodeKind::Container {
-                    bg: None,
-                    border: None,
-                    radii: [0.0; 4],
-                    shadow: None,
+                padding: taffy::Rect {
+                    left: length(pad_l),
+                    top: length(pad_t),
+                    right: length(pad_r),
+                    bottom: length(pad_b),
                 },
-            );
-            let _ = scene.add_node(
-                row,
+                margin: taffy::Rect {
+                    left: length(0.0),
+                    top: length(0.0),
+                    right: length(0.0),
+                    bottom: length(8.0),
+                },
+                ..Default::default()
+            },
+            NodeKind::Custom(Box::new(row_btn.clone())),
+        );
+        wire_notch_button(scene, row, &row_btn);
+        scene.set_tooltip(row, Some(&format!("{}{}", L10n::t("Open "), name)));
+        if let Some(n) = scene.nodes.get_mut(row) {
+            let (enter, exit) = (n.handlers.on_pointer_enter.take(), n.handlers.on_pointer_exit.take());
+            let (hot_in, hot_out) = (Arc::clone(&self.hovered_row), Arc::clone(&self.hovered_row));
+            let (app_in, app_out) = (group.app.clone(), group.app.clone());
+            n.handlers.on_pointer_enter = Some(Arc::new(move |id| {
+                if let Some(cb) = &enter {
+                    cb(id);
+                }
+                *hot_in.lock().unwrap_or_else(|p| p.into_inner()) = Some(app_in.clone());
+            }));
+            n.handlers.on_pointer_exit = Some(Arc::new(move |id| {
+                if let Some(cb) = &exit {
+                    cb(id);
+                }
+                let mut hot = hot_out.lock().unwrap_or_else(|p| p.into_inner());
+                if hot.as_deref() == Some(app_out.as_str()) {
+                    *hot = None;
+                }
+            }));
+        }
+
+        crate::windows::notch::messenger_logos::add_app_logo(scene, row, &group.app, 28.0, None, 0.0);
+        let col = scene.add_node(
+            row,
+            Style {
+                flex_direction: FlexDirection::Column,
+                flex_grow: 1.0,
+                flex_shrink: 1.0,
+                min_size: Size {
+                    width: length(0.0),
+                    height: auto(),
+                },
+                margin: taffy::Rect {
+                    left: length(10.0),
+                    right: length(10.0),
+                    top: length(0.0),
+                    bottom: length(0.0),
+                },
+                ..Default::default()
+            },
+            NodeKind::Container {
+                bg: None,
+                border: None,
+                radii: [0.0; 4],
+                shadow: None,
+            },
+        );
+        let mut texts = vec![(group.title.clone(), 13.0, 600, look.ink)];
+        if !group.text.trim().is_empty() {
+            texts.push((group.text.clone(), 12.0, 400, look.dim_notch));
+        }
+        let mut see_through = vec![col];
+        for (text, size, weight, color) in texts {
+            see_through.push(scene.add_node(
+                col,
                 Style {
-                    flex_grow: 1.0,
-                    flex_shrink: 1.0,
                     min_size: Size {
                         width: length(0.0),
                         height: auto(),
@@ -3554,30 +3917,152 @@ impl NotifyCenterController {
                     ..Default::default()
                 },
                 NodeKind::Text(Box::new(holm_ui::TextNodeData::new(
-                    format!("Holm {} available", rel.tag),
-                    single_line_text_style(look, 11.0, 600, Color32(look.current.accent)),
+                    text,
+                    single_line_text_style(look, size, weight, color),
                 ))),
-            );
-            let upd_btn = NotchButton::pill(look, "Update", None);
-            let acts = Arc::clone(&self.pending_actions);
-            upd_btn.set_on_click(Some(Arc::new(move || {
-                acts.lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .push(NotifyAction::OpenUpdater);
-            })));
-            let btn_id = scene.add_node(
-                row,
-                Style {
-                    size: Size {
-                        width: auto(),
-                        height: length(20.0),
-                    },
-                    flex_shrink: 0.0,
-                    ..Default::default()
+            ));
+        }
+        let brand = crate::windows::notch::messenger_logos::brand_color(&group.app);
+        let pill = scene.add_node(
+            row,
+            Style {
+                size: Size {
+                    width: auto(),
+                    height: length(16.0),
                 },
-                NodeKind::Custom(Box::new(FittedPill(upd_btn.clone()))),
-            );
-            wire_notch_button(scene, btn_id, &upd_btn);
+                min_size: Size {
+                    width: length(16.0),
+                    height: length(16.0),
+                },
+                padding: taffy::Rect {
+                    left: length(5.0),
+                    right: length(5.0),
+                    top: length(0.0),
+                    bottom: length(0.0),
+                },
+                flex_shrink: 0.0,
+                justify_content: JustifyContent::CENTER,
+                align_items: AlignItems::CENTER,
+                ..Default::default()
+            },
+            NodeKind::Container {
+                bg: Some(Brush::Solid(brand)),
+                border: None,
+                radii: [look.pick(3.0, 8.0); 4],
+                shadow: None,
+            },
+        );
+        see_through.push(pill);
+        see_through.push(scene.add_node(
+            pill,
+            Style::default(),
+            NodeKind::Text(Box::new(holm_ui::TextNodeData::new(
+                count_text(group.count.max(0) as usize),
+                text_style(look, 11.0, 600, Look::ink_on_color(brand)),
+            ))),
+        ));
+        for id in see_through {
+            if let Some(n) = scene.nodes.get_mut(id) {
+                n.handlers.transparent_to_hit = true;
+            }
+        }
+
+        let close_btn = NotchButton::default_round(look, NotchButtonContent::Icon('\u{E711}', 10.0));
+        let acts = Arc::clone(&self.pending_actions);
+        let app = group.app.clone();
+        close_btn.set_on_click(Some(Arc::new(move || {
+            acts.lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .push(NotifyAction::MarkAppRead(app.clone()));
+        })));
+        let close = scene.add_node(
+            row,
+            Style {
+                size: Size {
+                    width: length(26.0),
+                    height: length(26.0),
+                },
+                flex_shrink: 0.0,
+                margin: taffy::Rect {
+                    left: length(0.0),
+                    right: length(-5.0),
+                    top: length(-5.0),
+                    bottom: length(-5.0),
+                },
+                display: Display::None,
+                ..Default::default()
+            },
+            NodeKind::Custom(Box::new(close_btn.clone())),
+        );
+        wire_notch_button(scene, close, &close_btn);
+        scene.set_tooltip(close, Some(&L10n::t("Dismiss notification")));
+        self.message_rows.push((group.app, pill, close));
+    }
+
+    /// The app logos in the closed badge, beside the music and in the message pop-out
+    /// (`PopulateAppLogos`, `ShowMessage`); the instrument look shows only the count.
+    #[allow(clippy::too_many_arguments)]
+    pub fn sync_message_logos(
+        &mut self,
+        scene: &mut Scene,
+        textures: &mut TextureStore,
+        settings: &AppSettings,
+        look: &Look,
+        media_logos: NodeId,
+        media_pill: NodeId,
+        media_text: NodeId,
+    ) {
+        let Some(nodes) = self.nodes else { return };
+        for (app, decoded) in self.pending_icons.drain(..) {
+            if self.icon_textures.len() >= 128 {
+                for (_, old) in self.icon_textures.drain() {
+                    if let Some(old) = old {
+                        textures.remove(old);
+                    }
+                }
+            }
+            let texture = decoded.map(|img| {
+                let mut hasher = std::collections::hash_map::DefaultHasher::new();
+                std::hash::Hash::hash(&app, &mut hasher);
+                let id = TextureId(0x4C00_0000_0000_0000 | (std::hash::Hasher::finish(&hasher) & 0x00FF_FFFF_FFFF_FFFF));
+                textures.insert_rgba_premul(id, img.width, img.height, img.rgba_premul);
+                id
+            });
+            self.icon_textures.insert(app, texture);
+        }
+
+        let closed = self.closed_count(settings);
+        scene.set_visible(media_pill, closed > 0);
+        scene.set_text(media_text, count_text(closed));
+        let show_logos = !look.instrument && settings.closed_notch_messages && settings.messages;
+        let apps: Vec<String> = if show_logos {
+            self.message_groups().into_iter().map(|g| g.app).collect()
+        } else {
+            Vec::new()
+        };
+        let popup_app = self.popup_message.as_ref().map(|m| m.app.clone());
+        let key = (apps.clone(), popup_app.clone(), [nodes.badge_logos, media_logos, nodes.message_logo]);
+        if self.last_logos_key.as_ref() == Some(&key) {
+            return;
+        }
+        self.last_logos_key = Some(key);
+        use crate::state::{BADGE_LOGO_SIZE, BADGE_LOGO_SPACING, MEDIA_BADGE_LOGO_SIZE};
+        use crate::windows::notch::messenger_logos::add_app_logo;
+        for (host, size) in [
+            (nodes.badge_logos, BADGE_LOGO_SIZE as f32),
+            (media_logos, MEDIA_BADGE_LOGO_SIZE as f32),
+        ] {
+            clear_children(scene, host);
+            for app in &apps {
+                let icon = self.icon_textures.get(app).copied().flatten();
+                add_app_logo(scene, host, app, size, icon, BADGE_LOGO_SPACING as f32);
+            }
+        }
+        scene.set_visible(media_logos, !apps.is_empty());
+        clear_children(scene, nodes.message_logo);
+        if let Some(app) = popup_app {
+            let icon = self.icon_textures.get(&app).copied().flatten();
+            add_app_logo(scene, nodes.message_logo, &app, 28.0, icon, 0.0);
         }
     }
 
@@ -3597,43 +4082,127 @@ mod tests {
     use holm_core::notify::DownloadEvent;
     use holm_platform::{NotificationSnapshot, SystemNotification};
 
+    fn toast(id: u32, app_id: &str, name: &str, lines: &[&str], time: Timestamp) -> SystemNotification {
+        SystemNotification {
+            id,
+            app_id: Some(app_id.into()),
+            app_name: Some(name.into()),
+            lines: lines.iter().map(|l| l.to_string()).collect(),
+            time,
+        }
+    }
+
+    fn badges(pairs: &[(&str, &str)]) -> NotificationSnapshot {
+        NotificationSnapshot {
+            toasts: None,
+            badges: Some(pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()),
+            revisions: None,
+        }
+    }
+
     #[test]
-    fn inbox_applies_toasts_and_badges_with_exclusion_and_fifo_read_cap() {
+    fn inbox_counts_messengers_and_badges_but_only_pops_other_apps() {
+        let now = Timestamp::now();
         let mut inbox = Inbox::new();
+        inbox.start_watching(now - SignedDuration::from_secs(5));
         let snap = NotificationSnapshot {
             toasts: Some(vec![
-                SystemNotification {
-                    id: 1,
-                    app_id: Some("org.telegram.desktop".into()),
-                    app_name: Some("Telegram".into()),
-                    lines: vec!["Alice".into(), "Hey there".into()],
-                    time: Timestamp::now(),
-                },
-                SystemNotification {
-                    id: 2,
-                    app_id: Some("com.noisy.app".into()),
-                    app_name: Some("Noisy".into()),
-                    lines: vec!["Spam".into()],
-                    time: Timestamp::now(),
-                },
+                toast(1, "org.telegram.desktop", "Telegram", &["Alice", "Hey there"], now),
+                toast(2, "com.noisy.app", "Noisy", &["Spam", "more", "text"], now),
             ]),
             badges: Some(HashMap::from([("Slack".into(), "3".into())])),
             revisions: None,
         };
-        let arrived = inbox.apply(&snap, true, &["Noisy".into()], false);
-        assert!(arrived);
+        let update = inbox.apply_snapshot(&snap, true, &[], &[]);
+        assert!(update.changed);
+        assert_eq!(update.arrived.as_ref().map(|m| m.app.as_str()), Some("telegram"));
+        // Another app only pops out: its first line is the title, the rest the text.
+        let other = update.other.unwrap();
+        assert_eq!((other.title.as_str(), other.text.as_str()), ("Spam", "more · text"));
         assert_eq!(inbox.items().len(), 2);
         assert_eq!(inbox.unread_count(), 4);
         assert_eq!(inbox.app_id_of("telegram"), Some("org.telegram.desktop"));
+        let slack = inbox.items().iter().find(|i| i.app == "slack").unwrap();
+        assert!(slack.is_badge);
+        assert_eq!(slack.body, "3 unread messages");
 
-        inbox.mark_read("toast:1", true, &["Noisy".into()]);
+        // A muted messenger counts nothing; switched on again, it does.
+        assert!(inbox.refilter(&["telegram".into()]));
+        assert_eq!(inbox.unread_count(), 3);
+        assert!(inbox.refilter(&[]));
+
+        let (changed, _) = inbox.mark_read(Some("telegram"), &[], None);
+        assert!(changed);
         assert_eq!(inbox.items().len(), 1);
         assert!(inbox.is_read_toast(1));
 
-        for i in 10..300 {
-            inbox.mark_read(&format!("toast:{i}"), true, &[]);
-        }
+        let many: Vec<SystemNotification> = (10..300)
+            .map(|i| toast(i, "org.telegram.desktop", "Telegram", &["Bob", "Hi"], now))
+            .collect();
+        inbox.apply_snapshot(
+            &NotificationSnapshot { toasts: Some(many), badges: None, revisions: None },
+            true,
+            &[],
+            &[],
+        );
+        let mut receipts = Vec::new();
+        let (_, saved) = inbox.mark_read(Some("telegram"), &[], Some(&mut receipts));
+        assert!(saved);
+        assert_eq!(receipts.len(), INBOX_READ_CAP);
         assert_eq!(inbox.remembered_read_count(), INBOX_READ_CAP);
+    }
+
+    #[test]
+    fn badge_counts_what_is_unread_since_you_looked_and_pops_the_count() {
+        let mut inbox = Inbox::new();
+        inbox.start_watching(Timestamp::now());
+        // The number at start is unread, without a pop-out.
+        inbox.apply_snapshot(&badges(&[("com.squirrel.Discord.Discord", "2")]), false, &[], &[]);
+        assert!(!inbox.take_badge_pop_due());
+        assert_eq!(inbox.unread_count(), 2);
+
+        // Looked at Discord: nothing unread, though its badge still says 2.
+        inbox.mark_read(Some("discord"), &[], None);
+        assert_eq!(inbox.unread_count(), 0);
+        let update = inbox.apply_snapshot(&badges(&[("com.squirrel.Discord.Discord", "3")]), false, &[], &[]);
+        assert!(update.changed && update.arrived.is_none());
+        assert_eq!(inbox.unread_count(), 1);
+        assert!(inbox.take_badge_pop_due());
+
+        // 1.5 s later no notification said more: the count pops out.
+        let popped = inbox.pop_badge_count(&[]).arrived.unwrap();
+        assert!(popped.count_only);
+        assert_eq!(popped.text, "1 unread message");
+        assert!(inbox.pop_badge_count(&[]).arrived.is_none());
+
+        // The app clears its count: its messages are read.
+        inbox.apply_snapshot(&badges(&[("com.squirrel.Discord.Discord", "0")]), false, &[], &[]);
+        assert_eq!(inbox.unread_count(), 0);
+    }
+
+    #[test]
+    fn a_web_messenger_opens_its_site_and_rows_group_per_app() {
+        let now = Timestamp::now();
+        let mut ctrl = NotifyCenterController::new();
+        ctrl.inbox.start_watching(now - SignedDuration::from_secs(5));
+        let snap = NotificationSnapshot {
+            toasts: Some(vec![
+                toast(1, "", "Google Chrome", &["Alice", "Lunch?", "web.whatsapp.com"], now),
+                toast(2, "", "Google Chrome", &["Bob", "Later", "web.whatsapp.com"], now + SignedDuration::from_secs(1)),
+                toast(3, "com.squirrel.slack.slack", "Slack", &["Carol", "Ping"], now - SignedDuration::from_secs(1)),
+            ]),
+            badges: None,
+            revisions: None,
+        };
+        ctrl.inbox.apply_snapshot(&snap, false, &[], &[]);
+        let groups = ctrl.message_groups();
+        assert_eq!(groups.len(), 2);
+        assert_eq!((groups[0].app.as_str(), groups[0].count), ("whatsapp", 2));
+        assert_eq!((groups[0].title.as_str(), groups[0].text.as_str()), ("Bob", "Later"));
+        assert_eq!(groups[0].display.site.as_deref(), Some("web.whatsapp.com"));
+        // A browser's id never opens the messenger.
+        assert_eq!(ctrl.inbox.app_id_of("whatsapp"), None);
+        assert_eq!(groups[1].app, "slack");
     }
 
     #[test]
@@ -3650,7 +4219,7 @@ mod tests {
             badges: None,
             revisions: None,
         };
-        let arrived = inbox.apply(&snap, true, &[], true);
+        let arrived = inbox.apply(&snap, true, &[]);
         assert!(!arrived);
         assert_eq!(inbox.items().len(), 0);
     }
@@ -3701,6 +4270,17 @@ mod tests {
             &mut motion,
         );
         assert!(!ctrl.is_volume_active(3.0));
+
+        // A click elsewhere clears what leaves by itself; a task that waits for an answer stays.
+        assert!(!ctrl.has_passing_popout(3.0));
+        ctrl.show_task("Send file?", "notes.txt");
+        assert!(!ctrl.has_passing_popout(3.0));
+        ctrl.show_volume(0.5, false, 3.0, &mut motion);
+        assert!(ctrl.has_passing_popout(3.5));
+        ctrl.clear_popouts(3.5, &mut motion);
+        assert!(!ctrl.has_passing_popout(3.5));
+        assert!(ctrl.is_task_active());
+        ctrl.hide_task();
 
         let dl = Download {
             temp_path: PathBuf::from("/tmp/f.crdownload"),

@@ -366,6 +366,11 @@ impl MotionScheduler {
     }
 }
 
+/// The timer that wakes the windows while a tooltip waits for the pointer to rest.
+pub const TOOLTIP_TIMER: u64 = u64::MAX;
+/// How long the pointer rests on a node before its tooltip shows.
+const TOOLTIP_DELAY: std::time::Duration = std::time::Duration::from_millis(400);
+
 pub struct SurfaceState {
     pub role: SurfaceRole,
     pub window: NativeWindow,
@@ -530,7 +535,14 @@ impl UiEngine {
         }
     }
 
-    pub fn trim_memory(&self) {
+    /// Drops what can be rebuilt (glyphs, measured sizes, render caches), then lets the
+    /// platform return freed memory.
+    pub fn trim_memory(&mut self) {
+        self.text_engine.trim();
+        for surf in self.surfaces.values_mut() {
+            surf.last_display_list = DisplayList::new();
+            surf.renderer.trim();
+        }
         self.platform.trim_memory();
     }
 
@@ -568,12 +580,20 @@ impl UiEngine {
         };
         surf.scene
             .layout(surf.width as f32, surf.height as f32, &mut self.text_engine);
-        let list = surf.scene.paint(&mut self.text_engine);
+        // Painted into last frame's list, so its buffer is reused.
+        let mut list = std::mem::take(&mut surf.last_display_list);
+        list.clear();
+        surf.scene.paint_into(&mut self.text_engine, &mut list);
         self.text_engine.ensure_glyphs(&list);
-        surf.renderer
-            .render(&list, &self.text_engine.atlas, &self.textures)?;
+        surf.renderer.set_reuse_frames(self.animation_frame_active);
+        let rendered = surf
+            .renderer
+            .render(&list, &self.text_engine.atlas, &self.textures);
         surf.last_display_list = list;
-        Ok(())
+        if !self.animation_frame_active {
+            surf.renderer.release_scratch();
+        }
+        rendered
     }
 
     pub fn render_offscreen_png(
@@ -606,6 +626,26 @@ impl UiEngine {
         self.surfaces.get_mut(&role).map(|s| &mut s.scene)
     }
 
+    /// Shows the tooltips whose wait is over. Call once per frame: while one waits for the pointer
+    /// to rest, a timer brings the next frame.
+    pub fn step_tooltips(&mut self, now_s: f64) {
+        let mut waiting = false;
+        for surf in self.surfaces.values_mut() {
+            surf.scene.show_due_tooltip(TOOLTIP_DELAY);
+            waiting |= surf.scene.tooltip_waiting();
+        }
+        if self.motion.timers.get(&TOOLTIP_TIMER).is_some_and(|t| t.enabled) != waiting {
+            self.motion.set_timer(TOOLTIP_TIMER, 0.1, waiting, now_s);
+        }
+    }
+
+    /// The pointer left the window: its tooltip goes.
+    pub fn hide_tooltip(&mut self, role: SurfaceRole) {
+        if let Some(surf) = self.surfaces.get_mut(&role) {
+            surf.scene.hide_tooltip();
+        }
+    }
+
     pub fn dispatch_pointer_move(&mut self, role: SurfaceRole, x: f32, y: f32) -> Option<NodeId> {
         self.surfaces
             .get_mut(&role)?
@@ -624,6 +664,22 @@ impl UiEngine {
             .get_mut(&role)?
             .scene
             .dispatch_pointer_down(x, y, button)
+    }
+
+    /// As `dispatch_pointer_down`, with the host's click count and whether Shift is held.
+    pub fn dispatch_pointer_down_ex(
+        &mut self,
+        role: SurfaceRole,
+        x: f32,
+        y: f32,
+        button: PointerButton,
+        click_count: u8,
+        shift: bool,
+    ) -> Option<NodeId> {
+        self.surfaces
+            .get_mut(&role)?
+            .scene
+            .dispatch_pointer_down_ex(x, y, button, click_count, shift)
     }
 
     pub fn dispatch_pointer_up(

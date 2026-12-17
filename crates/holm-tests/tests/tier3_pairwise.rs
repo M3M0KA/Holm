@@ -403,6 +403,7 @@ fn t3_03_media_cover_math_album_design_and_notch_state_media() {
 
 #[test]
 fn t3_04_share_code_relay_link_secure_channel_and_file_transfer() {
+    let _lg = LoopbackGuard::enabled();
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -1030,7 +1031,8 @@ fn t3_08_quiet_hours_vip_popout_and_inbox_restart_persistence() {
     nc.apply_notifications_snapshot(&snap_non_vip, &settings, &platform, 1.0, &mut motion);
     assert!(nc.is_message_silenced("Discord", "Discord", "Bob", Some(&settings)));
     assert!(nc.popup_message.is_none());
-    assert_eq!(nc.inbox.unread_count(), 2);
+    // The badge's one message is the notification's: counted once.
+    assert_eq!(nc.inbox.unread_count(), 1);
 
     let snap_vip = NotificationSnapshot {
         toasts: Some(vec![
@@ -1051,7 +1053,7 @@ fn t3_08_quiet_hours_vip_popout_and_inbox_restart_persistence() {
     assert!(nc.is_badge_pop_active(2.0));
 
     nc.inbox
-        .mark_app_read("discord", true, &[], Some(&mut settings.read_toasts));
+        .mark_read(Some("discord"), &[], Some(&mut settings.read_toasts));
     settings.save_in(&env.data_dir);
     let raw_json = fs::read_to_string(env.settings_path()).unwrap();
     assert!(!raw_json.contains("Urgent") && !raw_json.contains("Late ping"));
@@ -1144,7 +1146,7 @@ fn t3_09_clipboard_history_privacy_formats_and_30s_password_wipe() {
         assert!(!notch.notify.clipboard_wipe.armed());
         assert_eq!(
             notch.notify.peek.as_ref().map(|p| p.title.as_str()),
-            Some("Clipboard cleared")
+            Some("Password cleared from the clipboard")
         );
     }
 
@@ -1262,8 +1264,10 @@ fn t3_10_phone_share_disk_space_safe_file_name_and_range() {
             .body(too_big)
             .send()
             .await;
+        // As C# 2.9.2 (IsAllowedFollowUpFile): a risky `.bin` may not follow an approved `.txt`, and
+        // that is checked before the space check, so this is 403. 507 is covered in phone_share's tests.
         if let Ok(resp) = big_res {
-            assert_eq!(resp.status().as_u16(), 507);
+            assert_eq!(resp.status().as_u16(), 403);
         }
         assert!(!recv_dir.join("huge.bin").exists());
         rx_srv.stop();
@@ -2089,7 +2093,7 @@ fn t3_17_reminders_en_de_parser_today_and_sound_alarm() {
             )
             .unwrap(),
         );
-        let _ = notch.notify.tick_timer(&reg.platform, t + 1.0, &mut reg.engine.motion);
+        let _ = notch.on_timer_tick(&reg.platform, false, &mut reg.engine.motion, t + 1.0);
         notch.expanded_request = false;
         notch.hovered = false;
         notch.tools.show_tool(
@@ -2745,18 +2749,21 @@ fn t3_22_calls_call_pause_media_and_notch_state_call() {
     reg.apply_notch_state(Some(ev_loop.session_mut()), false, t);
     assert_eq!(reg.state.notch_state, NotchState::Media);
 
-    *mock_sensors.activities.lock().unwrap() = vec![SensorActivity {
+    mock_sensors.set(vec![SensorActivity {
         camera: false,
         name: "Discord".into(),
         key: "discord".into(),
         since: Timestamp::now(),
-    }];
+    }]);
     reg.notch
         .as_mut()
         .unwrap()
         .refresh_platform_once(&reg.state.settings, &reg.platform);
     reg.apply_notch_state(Some(ev_loop.session_mut()), false, t + 1.0);
+    // Pausing music for the call shows a brief "Music paused for the call" peek (C# `NotchWindow.Call.cs:165`);
+    // once that 3s peek clears, the notch rests in Call.
     reg.step_frame_with_session(Some(ev_loop.session_mut()), t + 1.05);
+    reg.step_frame_with_session(Some(ev_loop.session_mut()), t + 4.5);
     assert_eq!(reg.state.notch_state, NotchState::Call);
     assert!((reg.notch.as_ref().unwrap().last_resolved.width - 190.0).abs() < 1e-3);
     assert!((reg.notch.as_ref().unwrap().last_resolved.height - 32.0).abs() < 1e-3);
@@ -2767,7 +2774,7 @@ fn t3_22_calls_call_pause_media_and_notch_state_call() {
         "NotchWindow must pause active media via MediaPlatform when a call begins"
     );
 
-    mock_sensors.activities.lock().unwrap().clear();
+    mock_sensors.set(Vec::new());
     reg.notch
         .as_mut()
         .unwrap()

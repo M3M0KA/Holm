@@ -166,6 +166,54 @@ pub enum DragOutcome {
     Link,
 }
 
+/// The edge or corner of a window a resize drag pulls.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResizeEdge {
+    Top,
+    Bottom,
+    Left,
+    Right,
+    TopLeft,
+    TopRight,
+    BottomLeft,
+    BottomRight,
+}
+
+impl ResizeEdge {
+    /// Grip size of the hub's borderless frame (`SettingsWindow.AddResizeGrips`): 6 px edges,
+    /// 12 px corner squares.
+    pub const EDGE: f64 = 6.0;
+    pub const CORNER: f64 = 12.0;
+
+    /// The grip under `(x, y)` in a `w`×`h` window, `None` inside the grips or outside the window.
+    pub fn at(x: f64, y: f64, w: f64, h: f64, edge: f64, corner: f64) -> Option<Self> {
+        if !(0.0..w).contains(&x) || !(0.0..h).contains(&y) {
+            return None;
+        }
+        let (cl, cr, ct, cb) = (x < corner, x >= w - corner, y < corner, y >= h - corner);
+        Some(match () {
+            _ if ct && cl => Self::TopLeft,
+            _ if ct && cr => Self::TopRight,
+            _ if cb && cl => Self::BottomLeft,
+            _ if cb && cr => Self::BottomRight,
+            _ if x < edge => Self::Left,
+            _ if x >= w - edge => Self::Right,
+            _ if y < edge => Self::Top,
+            _ if y >= h - edge => Self::Bottom,
+            _ => return None,
+        })
+    }
+
+    pub fn cursor(self) -> CursorKind {
+        match self {
+            Self::Left | Self::Right => CursorKind::EwResize,
+            Self::Top | Self::Bottom => CursorKind::NsResize,
+            Self::TopLeft | Self::BottomRight => CursorKind::NwseResize,
+            Self::TopRight | Self::BottomLeft => CursorKind::NeswResize,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MenuItemSpec {
     Action {
@@ -193,6 +241,50 @@ pub struct FilePickerOptions {
     pub title: String,
     pub allow_multiple: bool,
     pub filters: Vec<FileFilterSpec>,
+}
+
+/// What a file picker was opened for; its files come back as [`HostEvent::FilesPicked`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FilePickPurpose {
+    TotpBackup,
+    Design,
+    ProfilePicture,
+    /// A social page asked (chat attachment, Beam page); the tag goes back to it.
+    Social(String),
+    AiApp,
+    BeamFiles,
+}
+
+/// The pickers that are open, by request number.
+#[derive(Debug, Default)]
+pub struct FilePicks {
+    next: u64,
+    open: std::collections::HashMap<u64, FilePickPurpose>,
+}
+
+impl FilePicks {
+    /// Opens the system picker; the answer arrives later as `HostEvent::FilesPicked`.
+    pub fn open(
+        &mut self,
+        session: &mut dyn HostSession,
+        parent: Option<SurfaceRole>,
+        options: &FilePickerOptions,
+        purpose: FilePickPurpose,
+    ) {
+        self.next += 1;
+        self.open.insert(self.next, purpose);
+        session.open_files(parent, options, self.next);
+    }
+
+    /// The request number of the picker opened last.
+    pub fn last_request(&self) -> u64 {
+        self.next
+    }
+
+    /// The purpose of an answered picker; `None` for an unknown or repeated answer.
+    pub fn take(&mut self, request: u64) -> Option<FilePickPurpose> {
+        self.open.remove(&request)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -287,6 +379,11 @@ pub enum HostEvent {
         id: String,
     },
     MenuClosed(SurfaceRole),
+    /// A file picker's answer (empty when cancelled), for `HostSession::open_files`' request.
+    FilesPicked {
+        request: u64,
+        paths: Vec<PathBuf>,
+    },
     ClipboardReady,
     Wakeup,
     TimerDue,
@@ -339,6 +436,38 @@ pub trait HostClipboard: Send + Sync {
     fn set_image_bgra(&self, img: &ScreenImage) -> bool;
 }
 
+/// A PNG clipboard picture (X11 and Wayland `image/png`) as BGRA.
+#[cfg(target_os = "linux")]
+pub(crate) fn png_to_bgra(png: &[u8]) -> Option<ScreenImage> {
+    let img = image::load_from_memory_with_format(png, image::ImageFormat::Png).ok()?;
+    let rgba = img.to_rgba8();
+    let (w, h) = rgba.dimensions();
+    let mut bgra = rgba.into_raw();
+    for px in bgra.as_chunks_mut::<4>().0 {
+        px.swap(0, 2);
+    }
+    Some(ScreenImage {
+        width: w as i32,
+        height: h as i32,
+        bgra,
+    })
+}
+
+/// A BGRA picture as PNG, for the clipboard.
+#[cfg(target_os = "linux")]
+pub(crate) fn bgra_to_png(img: &ScreenImage) -> Option<Vec<u8>> {
+    let (w, h) = (u32::try_from(img.width).ok()?, u32::try_from(img.height).ok()?);
+    let mut rgba = img.bgra.get(..(w as usize) * (h as usize) * 4)?.to_vec();
+    for px in rgba.as_chunks_mut::<4>().0 {
+        px.swap(0, 2);
+    }
+    let mut out = std::io::Cursor::new(Vec::new());
+    image::RgbaImage::from_raw(w, h, rgba)?
+        .write_to(&mut out, image::ImageFormat::Png)
+        .ok()?;
+    Some(out.into_inner())
+}
+
 /// Adapts [`HostClipboard`] to `holm_ui::ClipboardBridge` for `Scene::dispatch_key_down`.
 pub struct HostClipboardBridge<'a>(pub &'a dyn HostClipboard);
 
@@ -364,11 +493,24 @@ pub trait HostWindow {
     fn set_fullscreen(&mut self, fullscreen: bool);
     fn activate(&mut self);
     fn begin_move_drag(&mut self);
+    /// Lets the window manager resize a borderless window from `edge` while the button is held.
+    /// Win32 resizes through `WM_NCHITTEST` and needs nothing here.
+    fn begin_resize_drag(&mut self, _edge: ResizeEdge) {}
+    /// Where the focused text field's caret is (logical px), so an IME shows its composition
+    /// and candidates there. `None` when no text field has focus.
+    fn set_ime_caret(&mut self, _caret: Option<holm_ui::Rect>) {}
     fn set_cursor(&mut self, cursor: CursorKind);
     fn set_allow_drop(&mut self, allow: bool);
     fn request_redraw(&mut self);
+    /// Drags `paths` out of the window while the left button is held; returns once they are
+    /// dropped (what the drop did with them) or the drag is given up (`None`).
     fn start_file_drag(&mut self, paths: &[PathBuf]) -> DragOutcome;
     fn close(&mut self);
+    /// Frosted glass behind the window's see-through pixels (C# `TransparencyLevelHint` blur).
+    /// Returns whether the system blurs; a system that can't keeps the plain see-through window.
+    fn set_blur_behind(&mut self, _blur: bool) -> bool {
+        false
+    }
 }
 
 pub trait HostSession {
@@ -393,11 +535,14 @@ pub trait HostSession {
         y: f64,
         items: &[MenuItemSpec],
     ) -> bool;
+    /// Opens the system file picker. The answer comes as `HostEvent::FilesPicked { request, .. }`:
+    /// at once after Windows' modal dialog, later on Linux, whose picker runs off the UI thread.
     fn open_files(
         &mut self,
         parent: Option<SurfaceRole>,
         options: &FilePickerOptions,
-    ) -> Vec<PathBuf>;
+        request: u64,
+    );
     fn quit(&mut self);
 }
 
@@ -638,6 +783,38 @@ mod tests {
             compute_wait_timeout(false, Some(9.0), 10.0),
             Some(Duration::ZERO)
         );
+    }
+
+    #[test]
+    fn resize_edge_matches_the_hub_grips() {
+        let hit = |x, y| ResizeEdge::at(x, y, 800.0, 600.0, ResizeEdge::EDGE, ResizeEdge::CORNER);
+        assert_eq!(hit(0.0, 0.0), Some(ResizeEdge::TopLeft));
+        assert_eq!(hit(11.0, 11.0), Some(ResizeEdge::TopLeft));
+        assert_eq!(hit(799.0, 0.0), Some(ResizeEdge::TopRight));
+        assert_eq!(hit(0.0, 599.0), Some(ResizeEdge::BottomLeft));
+        assert_eq!(hit(799.0, 599.0), Some(ResizeEdge::BottomRight));
+        assert_eq!(hit(3.0, 300.0), Some(ResizeEdge::Left));
+        assert_eq!(hit(796.0, 300.0), Some(ResizeEdge::Right));
+        assert_eq!(hit(400.0, 5.0), Some(ResizeEdge::Top));
+        assert_eq!(hit(400.0, 594.0), Some(ResizeEdge::Bottom));
+        assert_eq!(hit(400.0, 300.0), None);
+        assert_eq!(hit(6.0, 300.0), None);
+        assert_eq!(hit(400.0, 612.0), None, "outside the window");
+        assert_eq!(hit(-1.0, 300.0), None);
+        assert_eq!(ResizeEdge::BottomRight.cursor(), CursorKind::NwseResize);
+        assert_eq!(ResizeEdge::TopRight.cursor(), CursorKind::NeswResize);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn clipboard_png_round_trips_bgra() {
+        let img = ScreenImage {
+            width: 2,
+            height: 1,
+            bgra: vec![1, 2, 3, 255, 40, 50, 60, 128],
+        };
+        let back = png_to_bgra(&bgra_to_png(&img).unwrap()).unwrap();
+        assert_eq!((back.width, back.height, back.bgra), (2, 1, img.bgra));
     }
 
     #[test]

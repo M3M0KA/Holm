@@ -159,7 +159,6 @@ impl HostClipboard for CustomClipboard {
 struct CustomHostSession {
     inner: HeadlessSession,
     clip: Arc<CustomClipboard>,
-    picked_paths: Arc<Mutex<Vec<PathBuf>>>,
 }
 
 impl HostSession for CustomHostSession {
@@ -193,8 +192,8 @@ impl HostSession for CustomHostSession {
     ) -> bool {
         self.inner.show_context_menu(role, x, y, items)
     }
-    fn open_files(&mut self, _: Option<SurfaceRole>, _: &FilePickerOptions) -> Vec<PathBuf> {
-        self.picked_paths.lock().unwrap().clone()
+    fn open_files(&mut self, _: Option<SurfaceRole>, _: &FilePickerOptions, _: u64) {
+        // The test answers with `HostEvent::FilesPicked`.
     }
     fn quit(&mut self) {
         self.inner.quit();
@@ -214,7 +213,6 @@ impl CustomDriver {
         let sess = CustomHostSession {
             inner: HeadlessSession::new(base.waker()),
             clip: Arc::clone(&clip),
-            picked_paths: Arc::clone(&picked),
         };
         (
             Self {
@@ -410,6 +408,17 @@ fn notch_and_hub_share_single_achievement_book_and_verity_step_saves() {
         notch.verity.ate_flag.store(true, Ordering::Release);
     }
     reg.step_frame_with_session(Some(ev_loop.session_mut()), 0.1);
+
+    // Her achievement comes with switching her on, not with each pet (C# `SwitchVerity`)
+    assert_eq!(reg.achievements.lock().unwrap().value(AchievementBook::VERITY), 0);
+    reg.open_settings(ev_loop.session_mut(), Some("general"))
+        .unwrap();
+    {
+        let hub = reg.hub.as_mut().unwrap();
+        hub.switches.toggle_key(SettingKey::ShowVerity, false, 0.105);
+        hub.apply_changes(&mut reg.engine, &mut reg.state.settings, &reg.platform, 0.105);
+    }
+    reg.step_frame_with_session(Some(ev_loop.session_mut()), 0.11);
 
     // Verity achievement unlocked in shared book AND persisted on disk
     {
@@ -988,7 +997,7 @@ fn hub_escape_closes_chat_extras_without_closing_hub() {
         "none"
     );
 
-    // Second Escape closes HubWindow and arms 5s TIMER_TRIM_MEM
+    // Second Escape closes HubWindow and arms the 60 s TIMER_TRIM_MEM
     reg.handle_event(
         ev_loop.session_mut(),
         HostEvent::KeyDown {
@@ -1005,7 +1014,7 @@ fn hub_escape_closes_chat_extras_without_closing_hub() {
             .motion
             .timers
             .get(&timers::TIMER_TRIM_MEM)
-            .is_some_and(|t| t.enabled && (t.interval_s - 5.0).abs() < 1e-6)
+            .is_some_and(|t| t.enabled && (t.interval_s - 60.0).abs() < 1e-6)
     );
 }
 
@@ -1180,6 +1189,14 @@ fn settings_saves_profile_picture_and_account_dialogs_sync_end_to_end() {
         SurfaceRole::HubWindow,
         choose_btn,
         0.30,
+    );
+    reg.step_frame_with_session(Some(ev_loop.session_mut()), 0.33);
+    let request = reg.state.file_picks.last_request();
+    let paths = picked_paths.lock().unwrap().clone();
+    reg.handle_event(
+        ev_loop.session_mut(),
+        HostEvent::FilesPicked { request, paths },
+        0.34,
     );
     reg.step_frame_with_session(Some(ev_loop.session_mut()), 0.35);
     assert!(
@@ -1499,6 +1516,8 @@ fn held_achievement_flushes_on_hover_without_expanding() {
         assert!(!unlocked.is_empty());
     }
     reg.step_frame_with_session(Some(ev_loop.session_mut()), 0.13);
+    // Any state update inside the 140 ms hover delay (on Linux one came here) must not open it.
+    reg.apply_notch_state(Some(ev_loop.session_mut()), false, 0.13);
 
     assert_ne!(reg.state.notch_state, NotchState::Expanded);
     assert!(!reg.notch.as_ref().unwrap().notify.is_task_active());
@@ -2666,7 +2685,7 @@ fn open_notch_weather_and_timer_pills_fit_single_line_without_clipping() {
         rect
     };
 
-    let _add_rect = assert_pill_fits(&mut reg, weather_add_btn, "Add weather");
+    let _add_rect = assert_pill_fits(&mut reg, weather_add_btn, "+ Weather");
     let toggle_rect = assert_pill_fits(&mut reg, toggle_node, "Start");
     let reset_rect = assert_pill_fits(&mut reg, reset_node, "Reset");
     let plus_rect = assert_pill_fits(&mut reg, plus_node, "+1m");
@@ -2704,11 +2723,11 @@ fn open_notch_weather_and_timer_pills_fit_single_line_without_clipping() {
         "timer pills must not overlap after Pause transition: pause={pause_rect:?} reset={reset_rect_2:?} plus={plus_rect_2:?}"
     );
 
-    // Swap HomeLayout::MAIN and verify "Add weather" still fits cleanly on one line
+    // Swap HomeLayout::MAIN and verify "+ Weather" still fits cleanly on one line
     reg.state.settings.home_swapped = vec![HomeLayout::MAIN.to_string()];
     reg.apply_notch_state(Some(ev_loop.session_mut()), false, 0.35);
     let _ = reg.engine.render_surface(SurfaceRole::OverlayNotch);
-    let _swapped_add_rect = assert_pill_fits(&mut reg, weather_add_btn, "Add weather");
+    let _swapped_add_rect = assert_pill_fits(&mut reg, weather_add_btn, "+ Weather");
 }
 
 #[test]
@@ -2730,8 +2749,8 @@ fn open_notch_dynamic_rows_truncate_long_labels_and_keep_pills_inside_island() {
         let snap = NotificationSnapshot {
             toasts: Some(vec![SystemNotification {
                 id: 42,
-                app_id: Some("com.example.alerts".into()),
-                app_name: Some("Alerts".into()),
+                app_id: Some("com.squirrel.slack.slack".into()),
+                app_name: Some("Slack".into()),
                 lines: vec![
                     "Engineering Alerts".into(),
                     "Deployment #142 to production cluster eu-central-1 completed with 0 warnings across all nodes".into(),
@@ -2741,7 +2760,7 @@ fn open_notch_dynamic_rows_truncate_long_labels_and_keep_pills_inside_island() {
             badges: None,
             revisions: None,
         };
-        assert!(notch.notify.inbox.apply(&snap, true, &[], false));
+        assert!(notch.notify.inbox.apply(&snap, true, &[]));
         notch.notify.usb_drives = vec![RemovableDrive {
             id: "usb1".into(),
             name: "SANDISK_EXTREME_PRO_SSD_BACKUP_VOL_2026_ARCHIVE".into(),
@@ -2786,9 +2805,39 @@ fn open_notch_dynamic_rows_truncate_long_labels_and_keep_pills_inside_island() {
         let sc = reg.engine.scene(SurfaceRole::OverlayNotch).unwrap();
         let island_rect = sc.nodes.get(island_node).unwrap().window_rect;
         let dyn_children = sc.nodes.get(dynamic_rows_node).unwrap().children.clone();
-        assert_eq!(dyn_children.len(), 4, "expected Open, Eject, Show, Update rows");
-        let rows: Vec<_> = dyn_children
-            .into_iter()
+        assert_eq!(dyn_children.len(), 4, "expected message, Eject, Show, Update rows");
+        // The message row: logo, who wrote what (one line each), the count, the close button.
+        let message_row = &sc.nodes.get(dyn_children[0]).unwrap().children;
+        assert_eq!(message_row.len(), 4, "message row must have [logo, texts, count, close]");
+        let texts = &sc.nodes.get(message_row[1]).unwrap().children;
+        let body = sc.nodes.get(texts[1]).unwrap();
+        let count_rect = sc.nodes.get(message_row[2]).unwrap().window_rect;
+        let NodeKind::Text(body_text) = &body.kind else {
+            panic!("expected the message text");
+        };
+        assert_eq!(body_text.style.max_lines, Some(1));
+        assert_eq!(body_text.style.trimming, TextTrimming::CharacterEllipsis);
+        assert!(
+            body.window_rect.x >= island_rect.x && body.window_rect.right() <= count_rect.x,
+            "message text overlapped its count: text={:?} count={count_rect:?}",
+            body.window_rect
+        );
+        // The update's row is the whole button (`AddUpdateNotification`): logo, two lines, close.
+        let update_row = &sc.nodes.get(dyn_children[3]).unwrap().children;
+        assert_eq!(update_row.len(), 3, "update row must have [logo, texts, close]");
+        let update_texts = &sc.nodes.get(update_row[1]).unwrap().children;
+        for line in update_texts {
+            match &sc.nodes.get(*line).unwrap().kind {
+                NodeKind::Text(t) => {
+                    assert_eq!(t.style.max_lines, Some(1));
+                    assert_eq!(t.style.trimming, TextTrimming::CharacterEllipsis);
+                }
+                _ => panic!("expected Text lines in the update row"),
+            }
+        }
+        let rows: Vec<_> = dyn_children[1..3]
+            .iter()
+            .copied()
             .map(|row_id| {
                 let ch = &sc.nodes.get(row_id).unwrap().children;
                 assert_eq!(ch.len(), 2, "each dynamic action row must have [text, pill]");
@@ -2816,7 +2865,7 @@ fn open_notch_dynamic_rows_truncate_long_labels_and_keep_pills_inside_island() {
         ..TextStyle::default()
     };
 
-    let expected_pills = ["Open", "Eject", "Show", "Update"];
+    let expected_pills = ["Eject", "Show"];
     for ((text_rect, label_text, label_style, pill_rect), pill_label) in
         rows.into_iter().zip(expected_pills)
     {

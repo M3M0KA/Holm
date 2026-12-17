@@ -12,6 +12,7 @@ use tokio::task::JoinHandle;
 
 use crate::security::SecurityGuards;
 
+use super::peer_guard::SharingGuards;
 use super::secure_channel::{ChannelError, SecureChannel};
 use super::{CancelToken, NoopSharingSystem, SharingSystem};
 
@@ -397,8 +398,14 @@ impl FileTransfer {
             }
         }
 
+        if SecurityGuards::is_link(&folder) {
+            drop(pending);
+            return Err(TransferError::Io(std::io::Error::other(
+                "Refusing to write received files into a symlinked folder.",
+            )));
+        }
         fs::create_dir_all(&folder).await?;
-        let mut saved = Vec::with_capacity(offer.files.len());
+        let mut saved: Vec<PathBuf> = Vec::with_capacity(offer.files.len());
         let total = offer.total_bytes();
         let mut received: i64 = 0;
         let mut current: Option<PathBuf> = None;
@@ -406,9 +413,9 @@ impl FileTransfer {
             p(0.0);
         }
 
-        let res: Result<Vec<PathBuf>, TransferError> = async {
+        let res: Result<(), TransferError> = async {
             for file in &offer.files {
-                let path = Self::unique_path(&folder, &file.name);
+                let path = Self::unique_path(&folder, &file.name)?;
                 current = Some(path.clone());
                 let mut remaining = file.size;
                 {
@@ -462,17 +469,21 @@ impl FileTransfer {
             if let Some(p) = progress {
                 p(1.0);
             }
-            Ok(saved)
+            Ok(())
         }
         .await;
 
         if res.is_err() {
             drop(pending);
+            // Never leave half-written or partial multi-file batch files behind.
             if let Some(partial) = current {
                 let _ = std::fs::remove_file(partial);
             }
+            for path in &saved {
+                let _ = std::fs::remove_file(path);
+            }
         }
-        res.map(Some)
+        res.map(|()| Some(saved))
     }
 
     /// Checks and parses the first frame of a transfer: an `Offer` with a valid file list.
@@ -507,7 +518,7 @@ impl FileTransfer {
             }
             total += f.size;
             files.push(ShareFile {
-                name: SecurityGuards::safe_file_name(f.name.as_deref()),
+                name: Self::safe_file_name(f.name.as_deref()),
                 size: f.size,
             });
         }
@@ -557,38 +568,89 @@ impl FileTransfer {
         )
     }
 
-    /// Cleans a display name by removing control characters and directional marks, trimming, and truncating to `max`.
+    /// A name to show: no control, bidi, or invisible format characters, at most `max` long.
     pub fn clean_display_name(text: Option<&str>, max: usize) -> String {
-        let cleaned: String = text
-            .unwrap_or("")
-            .chars()
-            .filter(|&c| !c.is_control() && !Self::is_direction_mark(c))
-            .collect();
-        let trimmed = cleaned.trim();
-        trimmed.chars().take(max).collect()
+        let cleaned = SharingGuards::strip_unsafe_text(text, false, true);
+        cleaned.trim().chars().take(max).collect()
     }
 
+    /// A plain file name that can only land in the target folder: no folders, no "..", no leading dotfiles,
+    /// no characters Windows forbids, no device names (including first-dot stems like CON.txt.bak), no
+    /// whitespace-padding spoofing, not too long, and no text-direction/invisible format marks.
     pub fn safe_file_name(name: Option<&str>) -> String {
-        SecurityGuards::safe_file_name(name)
+        let normalized = name.unwrap_or("").replace('\\', "/");
+        let base = match normalized.rfind('/') {
+            Some(idx) => &normalized[idx + 1..],
+            None => normalized.as_str(),
+        };
+        let mut cleaned = String::with_capacity(base.len());
+        let mut prev_space = false;
+        for c in base.chars() {
+            if (c as u32) >= 0x10000 {
+                // Unicode Tag block becomes '_'; every other supplementary character is kept as is.
+                cleaned.push(if ('\u{E0000}'..='\u{E007F}').contains(&c) { '_' } else { c });
+                prev_space = false;
+                continue;
+            }
+            if c.is_control()
+                || Self::is_direction_mark(c)
+                || SharingGuards::is_unsafe_format_char(c, false)
+                || INVALID_ON_WINDOWS.contains(c)
+            {
+                cleaned.push('_');
+                prev_space = false;
+                continue;
+            }
+            if c.is_whitespace() {
+                if !prev_space {
+                    cleaned.push(' ');
+                }
+                prev_space = true;
+                continue;
+            }
+            cleaned.push(c);
+            prev_space = false;
+        }
+        let mut name = normalize_file_name(&cleaned);
+        if name.chars().count() > 150 {
+            name = normalize_file_name(&clip_keeping_extension(&name));
+            if name.chars().count() > 150 {
+                name = clip_keeping_extension(&name);
+            }
+        }
+        name
     }
 
-    pub fn unique_path(folder: &Path, name: &str) -> PathBuf {
+    /// "photo.png", or "photo (1).png" if that is taken. Skips symlinks and bounds collision loops.
+    pub fn unique_path(folder: &Path, name: &str) -> std::io::Result<PathBuf> {
+        fn is_free(candidate: &Path) -> bool {
+            !candidate.exists() && !SecurityGuards::is_link(candidate)
+        }
         let first = folder.join(name);
-        if !first.exists() {
-            return first;
+        if is_free(&first) {
+            return Ok(first);
         }
         let (stem, ext) = match name.rfind('.') {
             Some(dot) if dot + 1 < name.len() => (&name[..dot], &name[dot..]),
             Some(dot) => (&name[..dot], ""),
             None => (name, ""),
         };
-        for i in 1u64.. {
+        for i in 1..=10_000u32 {
             let candidate = folder.join(format!("{stem} ({i}){ext}"));
-            if !candidate.exists() {
-                return candidate;
+            if is_free(&candidate) {
+                return Ok(candidate);
             }
         }
-        unreachable!()
+        for _ in 0..64 {
+            let hex = format!("{:08x}", rand::random::<u32>());
+            let candidate = folder.join(format!("{stem} ({hex}){ext}"));
+            if is_free(&candidate) {
+                return Ok(candidate);
+            }
+        }
+        Err(std::io::Error::other(
+            "Couldn't find an unused destination filename.",
+        ))
     }
 
     pub fn has_room(folder: &Path, bytes: i64, system: &dyn SharingSystem) -> bool {
@@ -621,6 +683,54 @@ fn prefixed(tag: u8, payload: &[u8]) -> Vec<u8> {
     out.push(tag);
     out.extend_from_slice(payload);
     out
+}
+
+const INVALID_ON_WINDOWS: &str = "<>:\"/\\|?*";
+
+const RESERVED_NAMES: &[&str] = &[
+    "CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$", "COM0", "COM1", "COM2", "COM3", "COM4",
+    "COM5", "COM6", "COM7", "COM8", "COM9", "LPT0", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6",
+    "LPT7", "LPT8", "LPT9",
+];
+
+/// A Windows device name before the first dot: "CON", "con.txt", "CON.txt.bak", "COM0 .log".
+fn is_reserved_device_name(file_name: &str) -> bool {
+    let first = file_name.split('.').next().unwrap_or(file_name);
+    let first = first.trim_end_matches([' ', '.']);
+    RESERVED_NAMES.iter().any(|r| r.eq_ignore_ascii_case(first))
+}
+
+fn normalize_file_name(name: &str) -> String {
+    let name = name.trim().trim_end_matches(['.', ' ']);
+    if name.is_empty() || name.chars().all(|c| c == '.') {
+        return "file".to_string();
+    }
+    let mut name = name.to_string();
+    if name.starts_with('.') {
+        let stripped = name.trim_start_matches('.').trim();
+        if stripped.is_empty() {
+            return "file".to_string();
+        }
+        name = format!("_{stripped}");
+    }
+    if is_reserved_device_name(&name) {
+        name.insert(0, '_');
+    }
+    name
+}
+
+/// The first 150 characters, keeping an extension of at most 20 characters.
+fn clip_keeping_extension(name: &str) -> String {
+    let mut ext = match name.rfind('.') {
+        Some(idx) if idx + 1 < name.len() => &name[idx..],
+        _ => "",
+    };
+    if ext.chars().count() > 20 {
+        ext = "";
+    }
+    let keep = 150 - ext.chars().count();
+    let prefix: String = name.chars().take(keep).collect();
+    format!("{prefix}{ext}")
 }
 
 #[cfg(test)]
@@ -1012,6 +1122,88 @@ mod tests {
         assert!(FileTransfer::parse_offer_frame(&[1, b'{', b'}']).is_err());
 
         let _ = std::fs::remove_dir_all(&dst_dir);
+    }
+
+    // C# SharingSecurityHardeningTests.FileTransfer_SafeFileName_and_multi_file_abort_cleanup_work
+    #[tokio::test]
+    async fn safe_file_name_hardening_and_multi_file_abort_cleanup() {
+        for (input, expected) in [
+            ("CON.txt.bak", "_CON.txt.bak"),
+            ("COM0.log", "_COM0.log"),
+            ("LPT0", "_LPT0"),
+            (".bashrc", "_bashrc"),
+            ("..hidden.txt", "_hidden.txt"),
+            ("a\u{200B}b.txt", "a_b.txt"),
+            ("a\u{E0041}b.txt", "a_b.txt"),
+            ("a\t \u{00A0}b.txt", "a_ b.txt"),
+            ("...", "file"),
+            (". .", "file"),
+            ("photo\u{1F600}.png", "photo\u{1F600}.png"),
+        ] {
+            assert_eq!(FileTransfer::safe_file_name(Some(input)), expected, "input={input:?}");
+        }
+        assert_eq!(
+            FileTransfer::safe_file_name(Some(&format!("invoice.pdf{}.exe", " ".repeat(80)))),
+            "invoice.pdf .exe"
+        );
+
+        // Truncated name ending in trailing dots/spaces is normalized cleanly.
+        let long_dots = format!("{}{}.txt", "a".repeat(140), ".".repeat(20));
+        let safe_long = FileTransfer::safe_file_name(Some(&long_dots));
+        assert!(safe_long.chars().count() <= 150);
+        assert!(!safe_long.ends_with(".."));
+        let cut_at_dots = format!("{}{}", "b".repeat(149), ".".repeat(40));
+        assert_eq!(FileTransfer::safe_file_name(Some(&cut_at_dots)), "b".repeat(149));
+
+        // Multi-file abort cleans up ALL previously written files in the batch.
+        let target = temp_dir("batch_abort");
+        let (a_stream, b_stream) = duplex(64 * 1024);
+        let key = [0x5Bu8; 32];
+        let evil = SecureChannel::new(a_stream, &key, true, None, true).unwrap();
+        let receiver = SecureChannel::new(b_stream, &key, false, None, true).unwrap();
+        let target_cl = target.clone();
+        let receive = tokio::spawn(async move {
+            FileTransfer::receive_async(
+                &receiver,
+                Box::new(|_, _| Box::pin(async { true })),
+                &target_cl,
+                None,
+                &CancelToken::new(),
+            )
+            .await
+        });
+        let offer = br#"{"Sender":"Mallory","Files":[{"Name":"first.txt","Size":3},{"Name":"second.txt","Size":100}]}"#;
+        evil.send(&prefixed(FileTransfer::OFFER, offer)).await.unwrap();
+        assert_eq!(evil.receive().await.unwrap(), vec![FileTransfer::ANSWER, 1]);
+        evil.send(&[FileTransfer::DATA, b'o', b'k', b'!']).await.unwrap(); // completes first.txt
+        evil.send(&[FileTransfer::DATA, 1, 2]).await.unwrap(); // partial second.txt
+        drop(evil); // abort mid-batch
+
+        assert!(receive.await.unwrap().is_err());
+        assert_eq!(std::fs::read_dir(&target).unwrap().count(), 0);
+        let _ = std::fs::remove_dir_all(&target);
+    }
+
+    #[test]
+    fn display_names_are_cleaned_and_taken_names_are_never_handed_out() {
+        let dir = temp_dir("dangerous");
+        assert_eq!(FileTransfer::clean_display_name(Some(" Le\u{00AD}na\u{FEFF} "), 3), "Len");
+
+        // A taken name, a dangling link's name included, is never handed out.
+        std::fs::write(dir.join("taken.txt"), b"x").unwrap();
+        assert_eq!(
+            FileTransfer::unique_path(&dir, "taken.txt").unwrap(),
+            dir.join("taken (1).txt")
+        );
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(dir.join("nowhere"), dir.join("link.txt")).unwrap();
+            assert_eq!(
+                FileTransfer::unique_path(&dir, "link.txt").unwrap(),
+                dir.join("link (1).txt")
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     struct StubbornStream<S> {
